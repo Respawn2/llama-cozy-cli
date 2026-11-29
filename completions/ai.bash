@@ -7,21 +7,21 @@ _ai_complete() {
     local models; models=$(command ai list --names 2>/dev/null)
 
     if [ "$COMP_CWORD" -eq 1 ]; then
-        COMPREPLY=($(compgen -W "$cmds"$'\n'"$models" -- "$cur"))
+        mapfile -t COMPREPLY < <(compgen -W "$cmds"$'\n'"$models" -- "$cur")
         return
     fi
     case ${COMP_WORDS[1]} in
         run|chat|serve|rm|remove|bench)
             if [[ $cur == -* ]]; then
-                COMPREPLY=($(compgen -W $'--ctx\n--system\n--prompt\n--cpu\n--port\n--host\n--yes' -- "$cur"))
+                mapfile -t COMPREPLY < <(compgen -W $'--ctx\n--system\n--prompt\n--cpu\n--port\n--host\n--yes' -- "$cur")
             else
-                COMPREPLY=($(compgen -W "$models" -- "$cur"))
+                mapfile -t COMPREPLY < <(compgen -W "$models" -- "$cur")
             fi ;;
         config)
             if [ "$COMP_CWORD" -eq 2 ]; then
-                COMPREPLY=($(compgen -W $'show\npath\nedit\nget\nset' -- "$cur"))
+                mapfile -t COMPREPLY < <(compgen -W $'show\npath\nedit\nget\nset' -- "$cur")
             else
-                COMPREPLY=($(compgen -W $'MODELS_DIR\nSYSTEM_PROMPT\nCTX\nGPU_LAYERS\nHOST\nPORT\nBIN_DIR\nEXTRA_ARGS' -- "$cur"))
+                mapfile -t COMPREPLY < <(compgen -W $'MODELS_DIR\nSYSTEM_PROMPT\nCTX\nGPU_LAYERS\nHOST\nPORT\nBIN_DIR\nEXTRA_ARGS' -- "$cur")
             fi ;;
     esac
 }
