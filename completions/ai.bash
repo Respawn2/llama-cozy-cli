@@ -3,7 +3,7 @@
 _ai_complete() {
     local cur=${COMP_WORDS[COMP_CWORD]}
     local IFS=$'\n'
-    local cmds=$'run\nlist\nserve\npull\nrm\nbench\ndoctor\nconfig\nhelp'
+    local cmds=$'run\nlist\nserve\npull\nrm\nbench\ndoctor\nsetup\nupdate\nconfig\nhelp'
     local models; models=$(command ai list --names 2>/dev/null)
 
     if [ "$COMP_CWORD" -eq 1 ]; then
@@ -13,10 +13,12 @@ _ai_complete() {
     case ${COMP_WORDS[1]} in
         run|chat|serve|rm|remove|bench)
             if [[ $cur == -* ]]; then
-                mapfile -t COMPREPLY < <(compgen -W $'--ctx\n--system\n--prompt\n--cpu\n--port\n--host\n--yes' -- "$cur")
+                mapfile -t COMPREPLY < <(compgen -W $'--ctx\n--system\n--prompt\n--cpu\n--open\n--port\n--host\n--yes' -- "$cur")
             else
                 mapfile -t COMPREPLY < <(compgen -W "$models" -- "$cur")
             fi ;;
+        setup|update)
+            mapfile -t COMPREPLY < <(compgen -W $'--backend\n--dry-run\n--force\n--version' -- "$cur") ;;
         config)
             if [ "$COMP_CWORD" -eq 2 ]; then
                 mapfile -t COMPREPLY < <(compgen -W $'show\npath\nedit\nget\nset' -- "$cur")

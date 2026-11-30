@@ -4,6 +4,7 @@
 #   ./install.sh                    interactive install into ~/.local
 #   ./install.sh --yes              non-interactive, sensible defaults
 #   ./install.sh --prefix /usr/local   system-wide (uses sudo when needed)
+#   ./install.sh --setup            also download llama.cpp (auto-picks CUDA/Vulkan/CPU)
 #   ./install.sh --uninstall [--purge]
 
 set -u
@@ -15,6 +16,7 @@ PROMPT=""
 YES=0
 ACTION=install
 PURGE=0
+SETUP=auto
 SUDO=""
 
 BEGIN="# >>> llama-cozy-cli >>>"
@@ -34,6 +36,8 @@ while [ $# -gt 0 ]; do
         -y|--yes)      YES=1; shift ;;
         --uninstall)   ACTION=uninstall; shift ;;
         --purge)       PURGE=1; shift ;;
+        --setup)       SETUP=yes; shift ;;
+        --no-setup)    SETUP=no; shift ;;
         -h|--help)     usage; exit 0 ;;
         *)             die "Unknown option: $1 (see --help)" ;;
     esac
@@ -118,6 +122,7 @@ do_uninstall() {
     say "🐐 llama-cozy-cli: uninstalling…"
     $SUDO rm -f "$BINDIR/llama-cozy" "$BINDIR/ai" "$BINDIR/ailist" \
                 "$BASH_COMP/ai" "$ZSH_COMP/_ai" "$FISH_COMP/ai.fish"
+    rm -rf "${XDG_DATA_HOME:-$HOME/.local/share}/llama-cozy/engines" && say "🧹 downloaded llama.cpp engine removed"
     migrate_legacy
     drop_block "$HOME/.bashrc"
     drop_block "$(zshrc)"
@@ -151,7 +156,7 @@ do_install() {
             [ -x "$c/llama-cli" ] && { bindir_llama=$c; break; }
         done
         if [ -n "$bindir_llama" ]; then say "🔍 found llama.cpp in $bindir_llama (not in PATH)"
-        else warn "llama-cli not found. Install llama.cpp (https://github.com/ggml-org/llama.cpp) — you can still install now."; fi
+        else say "ℹ️  llama.cpp not found — that is fine, 'ai setup' can download the right build."; fi
     fi
 
     # Settings
@@ -187,6 +192,20 @@ do_install() {
     "$tool" config set MODELS_DIR "$MODELS_DIR" >/dev/null
     [ -n "$PROMPT" ] && "$tool" config set SYSTEM_PROMPT "$PROMPT" >/dev/null
     [ -n "$bindir_llama" ] && "$tool" config set BIN_DIR "$bindir_llama" >/dev/null
+
+    # llama.cpp itself: offer to fetch the right build for this machine
+    local have_llama=0 go=n
+    command -v llama-cli >/dev/null 2>&1 && have_llama=1
+    [ -n "$bindir_llama" ] && have_llama=1
+    if [ "$SETUP" = yes ]; then go=y
+    elif [ "$SETUP" = auto ] && [ $have_llama = 0 ]; then
+        if [ $YES = 1 ] || [ ! -t 0 ]; then
+            say "ℹ️  llama.cpp is not installed — run  ai setup  to download the right build."
+        else
+            go=$(ask "⬇️  llama.cpp not found. Download the right build for this PC now?" "Y")
+        fi
+    fi
+    case $go in [yY]*) "$tool" setup || warn "setup failed — retry later with:  ai setup" ;; esac
 
     # PATH + completion hooks for the user's login shell
     case ":$PATH:" in *":$BINDIR:"*) ;; *)

@@ -4,13 +4,15 @@
 # Requires bash >= 4.4 (any current Linux distro). License: MIT
 
 set -u
-VERSION="1.0.0"
+VERSION="1.1.0"
 PROG="${0##*/}"
 
 CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/llama-cozy"
 CONFIG_FILE="$CONFIG_DIR/config"
 STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/llama-cozy"
 LAST_FILE="$STATE_DIR/last"
+ENGINES_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/llama-cozy/engines"
+ENGINE_LINK="$ENGINES_DIR/current"
 
 # ---------------------------------------------------------------- defaults
 DEFAULT_PROMPT="You are a helpful, concise assistant. Give accurate, direct answers."
@@ -46,12 +48,28 @@ load_config() {
     BIN_DIR=${BIN_DIR/#\~/$HOME}
 }
 
-bin() { if [ -n "$BIN_DIR" ]; then printf '%s/%s' "$BIN_DIR" "$1"; else printf '%s' "$1"; fi; }
+# Where the llama.cpp binaries live: BIN_DIR (manual) > managed engine (ai setup) > PATH
+engine_dir() {
+    if [ -n "$BIN_DIR" ]; then printf '%s' "$BIN_DIR"
+    elif [ -x "$ENGINE_LINK/llama-cli" ]; then printf '%s' "$ENGINE_LINK"
+    fi
+}
+bin() {
+    local d; d=$(engine_dir)
+    if [ -n "$d" ]; then printf '%s/%s' "$d" "$1"; else printf '%s' "$1"; fi
+}
+# Make the engine's bundled libraries (CUDA runtime etc.) visible to what we launch
+engine_env() {
+    local d; d=$(engine_dir)
+    [ -n "$d" ] && export LD_LIBRARY_PATH="$d${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+    return 0
+}
 
 need_bin() {
     local b; b=$(bin "$1")
     command -v "$b" >/dev/null 2>&1 && return 0
-    die "'$1' not found. Install llama.cpp (https://github.com/ggml-org/llama.cpp) or point me to it:  $PROG config set BIN_DIR /path/to/llama.cpp/build/bin"
+    die "'$1' not found. Let me fetch llama.cpp for you:  $PROG setup
+   (or point me to your own build:  $PROG config set BIN_DIR /path/to/llama.cpp/build/bin)"
 }
 
 hsize() { du -hL "$1" 2>/dev/null | cut -f1; }
@@ -136,10 +154,12 @@ Usage:
   $PROG [model words…]            chat with a model (no words = last used / picker)
   $PROG run <model> [options]     same, with options (see below)
   $PROG list                      show local models        (alias: ailist)
-  $PROG serve <model>             OpenAI-compatible API + web UI (llama-server)
+  $PROG serve <model> [--open]    web UI + OpenAI-compatible API (llama-server); --open launches the browser
   $PROG pull <user/repo[:quant]>  download a GGUF from Hugging Face
   $PROG rm <model>                delete a model
-  $PROG bench <model>             quick speed benchmark (llama-bench)
+  $PROG bench <model> [-- …]      speed benchmark (llama-bench), e.g.  $PROG bench lfm -- -t 4,6,8
+  $PROG setup [--backend X]       download the right llama.cpp for THIS PC (CUDA / Vulkan / CPU)
+  $PROG update                    update that llama.cpp to the newest build
   $PROG doctor                    check the setup (GPU, llama.cpp, PATH…)
   $PROG config [show|set K V|get K|edit|path]
 
@@ -221,11 +241,12 @@ cmd_run() {
 }
 
 cmd_serve() {
-    local ctx=$CTX ngl=$GPU_LAYERS host=$HOST port=$PORT
+    local ctx=$CTX ngl=$GPU_LAYERS host=$HOST port=$PORT open=0
     local -a terms=() extra=() cfg_extra=()
     while [ $# -gt 0 ]; do
         case $1 in
             -c|--ctx)  ctx=${2:?"$1 needs a value"}; shift 2 ;;
+            --open)    open=1; shift ;;
             --port)    port=${2:?"$1 needs a value"}; shift 2 ;;
             --host)    host=${2:?"$1 needs a value"}; shift 2 ;;
             --cpu)     ngl=0; shift ;;
@@ -245,15 +266,42 @@ cmd_serve() {
     info "🌐 http://$host:$port   (web UI at /, OpenAI-compatible API at /v1)"
     case $host in 127.*|localhost) ;; *) info "⚠️  Listening beyond localhost without auth — consider:  -- --api-key SECRET" ;; esac
     info "🚀 ${name%.gguf}  (ctx $ctx, GPU layers $ngl) — Ctrl+C stops the server and frees VRAM"
+    if [ $open = 1 ]; then
+        local url="http://$host:$port" srv_pid=$$ i
+        case $host in 0.0.0.0|::) url="http://127.0.0.1:$port" ;; esac
+        if command -v xdg-open >/dev/null 2>&1; then
+            (
+                for i in $(seq 1 240); do
+                    kill -0 "$srv_pid" 2>/dev/null || exit 0
+                    if port_busy "$port"; then xdg-open "$url" >/dev/null 2>&1; exit 0; fi
+                    sleep 0.5
+                done
+            ) >/dev/null 2>&1 &
+        else
+            info "   (xdg-open not found — open $url yourself)"
+        fi
+    fi
     exec "$(bin llama-server)" -m "$model" -ngl "$ngl" -c "$ctx" --host "$host" --port "$port" \
         --alias "${name%.gguf}" "${cfg_extra[@]}" "${extra[@]}"
 }
 
 cmd_bench() {
+    local -a terms=() extra=()
+    local a has_ngl=0
+    while [ $# -gt 0 ]; do
+        case $1 in
+            --) shift; extra=("$@"); break ;;
+            *)  terms+=("$1"); shift ;;
+        esac
+    done
+    for a in "${extra[@]}"; do case $a in -ngl|--n-gpu-layers) has_ngl=1 ;; esac; done
     need_bin llama-bench
-    resolve_model "$@"
+    resolve_model "${terms[@]}"
     remember "$RESOLVED"
-    exec "$(bin llama-bench)" -m "$RESOLVED" -ngl "$GPU_LAYERS"
+    if [ $has_ngl = 1 ]; then
+        exec "$(bin llama-bench)" -m "$RESOLVED" "${extra[@]}"
+    fi
+    exec "$(bin llama-bench)" -m "$RESOLVED" -ngl "$GPU_LAYERS" "${extra[@]}"
 }
 
 cmd_pull() {
@@ -348,10 +396,11 @@ cmd_doctor() {
     good() { printf '  ✅ %s\n' "$*"; }
     warn() { printf '  ⚠️  %s\n' "$*"; ok=1; }
     echo "🩺 llama-cozy $VERSION"
+    if [ -f "$ENGINE_LINK/.cozy-info" ]; then good "managed engine: $(tr '\n' ' ' < "$ENGINE_LINK/.cozy-info")"; fi
 
     for b in llama-cli llama-server; do
         if command -v "$(bin $b)" >/dev/null 2>&1; then good "$b → $(command -v "$(bin $b)")"
-        else warn "$b not found (set BIN_DIR or install llama.cpp)"; fi
+        else warn "$b not found → run:  $PROG setup"; fi
     done
     if command -v "$(bin llama-bench)" >/dev/null 2>&1; then good "llama-bench found"
     else info "  ·  llama-bench missing (only needed for '$PROG bench')"; fi
@@ -361,15 +410,28 @@ cmd_doctor() {
         [ -n "$out" ] && printf '     %s\n' "$out"
     fi
 
+    local smi_out smi_rc devs
     if command -v nvidia-smi >/dev/null 2>&1; then
-        gpu=$(nvidia-smi --query-gpu=name,memory.total --format=csv,noheader 2>/dev/null | head -n1)
-        [ -n "$gpu" ] && good "NVIDIA GPU: $gpu"
+        smi_out=$(nvidia-smi --query-gpu=name,memory.total --format=csv,noheader 2>&1); smi_rc=$?
+        if [ $smi_rc -eq 0 ] && [ -n "$smi_out" ]; then
+            gpu=$(head -n1 <<< "$smi_out"); good "NVIDIA GPU: $gpu"
+        else
+            gpu=broken
+            warn "nvidia-smi failed: $(head -n1 <<< "$smi_out")"
+            info "     (a driver/library mismatch right after a driver update is usually fixed by a reboot)"
+        fi
     elif command -v rocm-smi >/dev/null 2>&1; then gpu=amd; good "AMD GPU (ROCm) detected"
     elif command -v vulkaninfo >/dev/null 2>&1; then gpu=vk; good "Vulkan device available"
     else info "  ·  no GPU tooling found — CPU mode (use --cpu, or: $PROG config set GPU_LAYERS 0)"; fi
-    if [ -n "$gpu" ] && command -v "$(bin llama-cli)" >/dev/null 2>&1; then
-        "$(bin llama-cli)" --version 2>&1 | grep -qiE 'cuda|vulkan|rocm|hip|sycl' \
-            || warn "GPU found, but this llama.cpp build shows no GPU backend (rebuild with -DGGML_CUDA=ON / -DGGML_VULKAN=ON)"
+
+    if command -v "$(bin llama-cli)" >/dev/null 2>&1; then
+        devs=$("$(bin llama-cli)" --list-devices 2>&1 </dev/null | grep -E '^[[:space:]]*(CUDA|Vulkan|ROCm|HIP|SYCL|Metal|OpenCL)[0-9]*:')
+        [ -z "$devs" ] && devs=$("$(bin llama-cli)" --version 2>&1 | grep -iE 'ggml_(cuda|vulkan)_init|found [0-9]+ (CUDA|Vulkan)')
+        if [ -n "$devs" ]; then
+            good "llama.cpp sees a GPU device:"; printf '     %s\n' "$devs"
+        elif [ -n "$gpu" ]; then
+            warn "a GPU is present, but llama.cpp lists no GPU device — models will run on the CPU → run:  $PROG setup   (or: $PROG setup --backend vulkan)"
+        fi
     fi
 
     if [ -d "$MODELS_DIR" ]; then good "models dir: $MODELS_DIR ($(list_models | wc -l) models)"
@@ -386,9 +448,172 @@ cmd_doctor() {
     return $ok
 }
 
+# ---------------------------------------------------------------- engine management
+GH_API="https://api.github.com/repos/ggml-org/llama.cpp"
+GH_DL="https://github.com/ggml-org/llama.cpp/releases/download"
+
+gh_curl() {
+    local -a auth=()
+    [ -n "${GITHUB_TOKEN:-}" ] && auth=(-H "Authorization: Bearer $GITHUB_TOKEN")
+    curl -fsSL "${auth[@]}" "$@"
+}
+
+asset_exists() { curl -fsSL --max-time 25 -r 0-0 -o /dev/null "$GH_DL/$1/$2" 2>/dev/null; }
+
+vnum() { local a=${1%%.*} b=${1#*.}; echo $((a * 1000 + b)); }
+
+driver_cuda() {  # highest CUDA version the installed NVIDIA driver supports
+    nvidia-smi 2>/dev/null | grep -oE 'CUDA( UMD)? Version: *[0-9]+\.[0-9]+' | head -n1 | grep -oE '[0-9]+\.[0-9]+'
+}
+
+detect_backend() {
+    if command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi -L >/dev/null 2>&1; then echo cuda; return; fi
+    if [ -e /dev/kfd ] || command -v rocm-smi >/dev/null 2>&1; then echo vulkan; return; fi
+    if command -v vulkaninfo >/dev/null 2>&1 \
+       && vulkaninfo --summary 2>/dev/null | grep -qE 'PHYSICAL_DEVICE_TYPE_(DISCRETE|INTEGRATED)_GPU'; then
+        echo vulkan; return
+    fi
+    echo cpu
+}
+
+cmd_setup() {
+    local backend="" want_tag="" dry=0 force=0
+    while [ $# -gt 0 ]; do
+        case $1 in
+            --backend) backend=${2:?"--backend needs cuda, vulkan or cpu"}; shift 2 ;;
+            --version) want_tag=${2:?"--version needs a tag like b12847"}; shift 2 ;;
+            --dry-run) dry=1; shift ;;
+            --force)   force=1; shift ;;
+            *)         die "Unknown option '$1'. Usage: $PROG setup [--backend cuda|vulkan|cpu] [--version bNNNN] [--dry-run] [--force]" ;;
+        esac
+    done
+    [ "$(uname -s)" = Linux ] || die "'$PROG setup' supports Linux only"
+    command -v curl >/dev/null 2>&1 || die "curl is required for setup"
+    command -v tar  >/dev/null 2>&1 || die "tar is required for setup"
+    local arch
+    case $(uname -m) in
+        x86_64|amd64)  arch=x64 ;;
+        aarch64|arm64) arch=arm64 ;;
+        *) die "No prebuilt llama.cpp for $(uname -m). Build it from source, then:  $PROG config set BIN_DIR <path>" ;;
+    esac
+    case $backend in ''|cuda|vulkan|cpu) ;; *) die "--backend must be cuda, vulkan or cpu" ;; esac
+    if [ -z "$backend" ]; then backend=$(detect_backend); info "🔎 backend: $backend (auto-detected)"; fi
+
+    # Newest build that actually has our assets (fresh builds upload them gradually).
+    # Only github.com pages are used (no API quota): tags come from the public release feed,
+    # and each asset is probed with a 1-byte ranged request.
+    local -a tags=()
+    if [ -n "$want_tag" ]; then tags=("$want_tag")
+    else
+        mapfile -t tags < <(curl -fsSL "https://github.com/ggml-org/llama.cpp/releases.atom" 2>/dev/null \
+                            | grep -oE 'releases/tag/b[0-9]+' | cut -d/ -f3 | awk '!seen[$0]++' | head -n 8)
+        if [ ${#tags[@]} -eq 0 ]; then
+            mapfile -t tags < <(gh_curl "$GH_API/releases?per_page=8" 2>/dev/null | grep -oE '"tag_name": *"b[0-9]+"' | grep -oE 'b[0-9]+')
+        fi
+    fi
+    [ ${#tags[@]} -gt 0 ] || die "Could not reach GitHub to look up llama.cpp releases (no network?)"
+
+    local tag main_asset="" cudart_asset="" cuda_ver="" drv="" found=0 maj min
+    [ "$backend" = cuda ] && { drv=$(driver_cuda); [ -n "$drv" ] || drv=12.8; }
+    for tag in "${tags[@]}"; do
+        main_asset=""; cudart_asset=""; cuda_ver=""
+        case $backend in
+            cpu)    main_asset="llama-$tag-bin-ubuntu-$arch.tar.gz" ;;
+            vulkan) main_asset="llama-$tag-bin-ubuntu-vulkan-$arch.tar.gz" ;;
+            cuda)
+                for maj in 14 13 12; do
+                    for min in 9 8 7 6 5 4 3 2 1 0; do
+                        [ "$(vnum "$maj.$min")" -le "$(vnum "$drv")" ] || continue
+                        if asset_exists "$tag" "llama-$tag-bin-ubuntu-cuda-$maj.$min-$arch.tar.gz" \
+                           && asset_exists "$tag" "cudart-llama-$tag-bin-ubuntu-cuda-$maj.$min-$arch.tar.gz"; then
+                            cuda_ver="$maj.$min"; break 2
+                        fi
+                    done
+                done
+                [ -n "$cuda_ver" ] || continue
+                main_asset="llama-$tag-bin-ubuntu-cuda-$cuda_ver-$arch.tar.gz"
+                cudart_asset="cudart-llama-$tag-bin-ubuntu-cuda-$cuda_ver-$arch.tar.gz"
+                found=1; break ;;
+        esac
+        asset_exists "$tag" "$main_asset" || continue
+        found=1; break
+    done
+    if [ $found = 0 ]; then
+        if [ "$backend" = cuda ]; then
+            die "No CUDA build found that your driver supports (it reports CUDA $drv). Update the NVIDIA driver, or use:  $PROG setup --backend vulkan"
+        fi
+        die "Could not find a '$backend' build for $arch in the recent llama.cpp releases"
+    fi
+
+    local label=$backend; [ -n "$cuda_ver" ] && label="cuda-$cuda_ver"
+    local dest="$ENGINES_DIR/$tag-$label"
+    info "📦 llama.cpp $tag, backend: $label"
+    info "   $main_asset"
+    [ -n "$cudart_asset" ] && info "   $cudart_asset  (CUDA libraries, big one — only downloaded once)"
+    [ $dry = 1 ] && { info "(dry run: nothing downloaded)"; return 0; }
+
+    if [ -f "$dest/.cozy-info" ] && [ $force = 0 ]; then
+        ln -sfn "$dest" "$ENGINE_LINK"
+        info "✅ Already up to date ($tag, $label). Use --force to reinstall."
+        return 0
+    fi
+
+    mkdir -p "$ENGINES_DIR/.dl"
+    local tmp="$ENGINES_DIR/.tmp-$$" a rc
+    rm -rf "$tmp"; mkdir -p "$tmp"
+    for a in "$main_asset" ${cudart_asset:+"$cudart_asset"}; do
+        info "⬇️  $a"
+        curl -fL -C - --progress-bar -o "$ENGINES_DIR/.dl/$a.part" "$GH_DL/$tag/$a"; rc=$?
+        { [ $rc -eq 0 ] || [ $rc -eq 33 ]; } || die "Download failed — run the same command again to resume"
+        mv "$ENGINES_DIR/.dl/$a.part" "$ENGINES_DIR/.dl/$a"
+        tar -xzf "$ENGINES_DIR/.dl/$a" -C "$tmp" --strip-components=1 || die "Could not unpack $a"
+        rm -f "$ENGINES_DIR/.dl/$a"
+    done
+    [ -x "$tmp/llama-cli" ] || die "Unexpected archive layout (no llama-cli inside)"
+
+    rm -rf "$dest"; mv "$tmp" "$dest"
+    printf 'tag=%s\nbackend=%s\n' "$tag" "$label" > "$dest/.cozy-info"
+    ln -sfn "$dest" "$ENGINE_LINK"
+
+    # Does it run? Does it see the GPU?
+    local devs
+    if ! LD_LIBRARY_PATH="$dest${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" "$dest/llama-cli" --version >/dev/null 2>&1; then
+        info "⚠️  The downloaded llama-cli doesn't start on this system. Missing libraries:"
+        LD_LIBRARY_PATH="$dest" ldd "$dest/llama-cli" 2>&1 | grep 'not found' | sed 's/^/     /' >&2
+    fi
+    devs=$(LD_LIBRARY_PATH="$dest${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" "$dest/llama-cli" --list-devices 2>&1 </dev/null \
+           | grep -E '^[[:space:]]*(CUDA|Vulkan|ROCm|HIP|SYCL|Metal|OpenCL)[0-9]*:')
+    if [ -n "$devs" ]; then
+        info "🎮 GPU found:"; printf '     %s\n' "$devs" >&2
+    elif [ "$backend" != cpu ]; then
+        info "⚠️  Installed, but no GPU device was found — it will run on the CPU."
+        [ "$backend" = cuda ] && info "   Try the lighter alternative:  $PROG setup --backend vulkan"
+    fi
+
+    # tidy up: older engines, and a stale manual BIN_DIR that would override this one
+    local d
+    for d in "$ENGINES_DIR"/*/; do
+        d=${d%/}; [ -L "$d" ] && continue
+        [ "$d" = "$dest" ] || { rm -rf "$d"; info "🧹 removed old engine ${d##*/}"; }
+    done
+    if [ -n "$BIN_DIR" ]; then
+        cmd_config set BIN_DIR "" >/dev/null 2>&1
+        BIN_DIR=""
+        info "ℹ️  Your manual BIN_DIR setting was cleared — the managed engine is used now."
+    fi
+    info "✅ Done. Check with:  $PROG doctor"
+}
+
+cmd_update() {
+    local cur=""
+    [ -f "$ENGINE_LINK/.cozy-info" ] && cur=$(sed -n 's/^backend=//p' "$ENGINE_LINK/.cozy-info" | sed -E 's/^(cuda)-.*/\1/')
+    if [ -n "$cur" ]; then cmd_setup --backend "$cur" "$@"; else cmd_setup "$@"; fi
+}
+
 # ---------------------------------------------------------------- dispatch
 main() {
     load_config
+    engine_env
     if [ "$PROG" = ailist ]; then cmd_list "$@"; return; fi
     case ${1:-} in
         "")                    cmd_run ;;
@@ -399,6 +624,8 @@ main() {
         rm|remove)             shift; cmd_rm "$@" ;;
         bench)                 shift; cmd_bench "$@" ;;
         doctor)                shift; cmd_doctor ;;
+        setup)                 shift; cmd_setup "$@" ;;
+        update)                shift; cmd_update "$@" ;;
         config)                shift; cmd_config "$@" ;;
         help|-h|--help)        usage ;;
         version|-V|--version)  echo "llama-cozy $VERSION" ;;

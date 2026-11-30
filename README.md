@@ -1,5 +1,8 @@
 # 🦙 llama-cozy-cli
 
+[![ci](https://github.com/Respawn2/llama-cozy-cli/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Respawn2/llama-cozy-cli/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
+
 **llama.cpp without the monster command lines.** A tiny, daemon-free launcher for local LLMs on Linux.
 
 ```console
@@ -17,6 +20,7 @@ Ollama and LM Studio keep a service or an Electron app alive and hold on to VRAM
 - **Fuzzy model matching** — case-insensitive, every word must match: `ai qwen 8b q4`. If several models match you get a picker (`fzf` if installed, a numbered menu otherwise) instead of a silent wrong guess.
 - **Works in any shell** — it is a normal executable in `~/.local/bin`, not a shell function. fish, bash, zsh, nushell, dash… all behave identically. Tab-completion for fish, bash and zsh.
 - **Works on any distro** — pure bash + coreutils. Optional extras: `curl` (for `pull`), `fzf` (nicer picker).
+- **`ai setup` — zero manual work** — detects your GPU and downloads the right official llama.cpp build (CUDA / Vulkan / CPU) plus the CUDA libraries it needs. No compiling, no `LD_LIBRARY_PATH`, no copying files into `/usr`.
 - **GPU-agnostic** — NVIDIA / AMD / Vulkan / CPU: whatever your llama.cpp build supports. `GPU_LAYERS` is configurable, `--cpu` forces CPU.
 - **`serve`** — one command for `llama-server` (OpenAI API + web UI), picks a free port automatically.
 - **`pull`** — download GGUFs straight from Hugging Face, resumable, handles split models, supports gated repos via `HF_TOKEN`.
@@ -28,10 +32,10 @@ Ollama and LM Studio keep a service or an Electron app alive and hold on to VRAM
 
 ## 📦 Install
 
-Requirements: **llama.cpp** (`llama-cli`, ideally `llama-server`), **bash ≥ 4.4** (every current distro), `find`, `du`.
+Requirements: **bash ≥ 4.4** (every current distro), `find`, `du`, `curl`, `tar`. llama.cpp itself is optional: `ai setup` downloads it for you (or bring your own).
 
 ```bash
-git clone https://github.com/<your-user>/llama-cozy-cli
+git clone https://github.com/Respawn2/llama-cozy-cli
 cd llama-cozy-cli
 ./install.sh
 ```
@@ -48,7 +52,18 @@ The installer asks for your models folder (it suggests `~/.lmstudio/models`, `~/
 
 > **Upgrading from the first version** (fish functions / `~/.llama-cozy-env`)? Just run `./install.sh` again — the old functions, rc blocks and env file are removed (with `.cozy-bak` backups) and your old models path and prompt are carried over. Old fish functions would otherwise shadow the new command.
 
-**llama.cpp not in `PATH`?** Point to your build: `ai config set BIN_DIR ~/llama.cpp/build/bin`.
+### 🚀 Get llama.cpp automatically
+
+```bash
+ai setup                      # auto-detect: NVIDIA → CUDA, AMD/Intel GPU → Vulkan, else CPU
+ai setup --backend vulkan     # force a backend (Vulkan is a ~40 MB download, CUDA ~700 MB)
+ai setup --dry-run            # show what would be downloaded
+ai update                     # newest build, same backend
+```
+
+`setup` picks the newest official build that exists for your platform, chooses the CUDA version your driver supports, downloads it into `~/.local/share/llama-cozy/engines/`, checks that it starts and that it sees the GPU, and removes the previous engine. Everything stays inside your home directory; nothing is installed system-wide. Linux x86_64 and arm64.
+
+**Already have your own llama.cpp build?** Skip `setup` and point to it: `ai config set BIN_DIR ~/llama.cpp/build/bin`.
 
 ## 🕹️ Usage
 
@@ -59,7 +74,8 @@ ai list                      show local models          (also: ailist)
 ai serve <model>             OpenAI-compatible server + web UI
 ai pull <user/repo[:quant]>  download from Hugging Face (default quant: Q4_K_M)
 ai rm <model> [-y]           delete a model (all shards)
-ai bench <model>             llama-bench
+ai bench <model> [-- …]      llama-bench; raw flags after --, e.g. ai bench lfm -- -t 4,6,8
+ai setup [--backend X]       download the right llama.cpp for this PC (also: ai update)
 ai doctor                    check the setup
 ai config [show|get K|set K V|edit|path]
 ```
@@ -79,6 +95,7 @@ ai config [show|get K|set K V|edit|path]
 ```bash
 ai serve qwen                       # http://127.0.0.1:8080  (UI at /, API at /v1)
 ai serve qwen --port 9000 --host 0.0.0.0 -- --api-key SECRET
+ai serve qwen --open                # also opens the web UI in your browser
 ```
 
 Point any OpenAI-compatible client at `http://127.0.0.1:8080/v1`. Binding beyond localhost prints a warning — use `--api-key`.
@@ -119,7 +136,7 @@ Flash attention and colors are left to llama.cpp's own defaults (modern builds e
 |---|---|
 | `ai: command not found` | open a new terminal; or add `~/.local/bin` to `PATH`; run `./install.sh` again |
 | Old behaviour / wrong `ai` | `ai doctor` reports shadowing functions or another `ai` binary |
-| Runs on CPU despite a GPU | `ai doctor` — your llama.cpp build lacks a GPU backend (`-DGGML_CUDA=ON`, `-DGGML_VULKAN=ON`, …) |
+| Runs on CPU despite a GPU | `ai doctor` shows it. Run `ai setup` (or `ai setup --backend vulkan`). After a driver update, **reboot** — `nvidia-smi: Driver/library version mismatch` means the old kernel module is still loaded |
 | `out of memory` | smaller quant, `-c 2048`, or fewer layers: `ai config set GPU_LAYERS 20` |
 | Model not listed | check `ai config get MODELS_DIR`; `mmproj*` files and non-first shards are hidden on purpose |
 
@@ -127,6 +144,7 @@ Flash attention and colors are left to llama.cpp's own defaults (modern builds e
 
 - [ ] per-model presets (context, prompt, sampling)
 - [ ] `ai chat --image` for multimodal models (`mmproj` auto-pairing)
+- [ ] repetition-safe sampling presets (`--repeat-penalty`, DRY) per model
 - [ ] packaging: COPR (Fedora), AUR, `.deb`
 
 PRs and issues welcome.

@@ -11,6 +11,8 @@ _ai() {
         'rm:delete a model'
         'bench:benchmark a model'
         'doctor:check the setup'
+        'setup:download the right llama.cpp for this PC'
+        'update:update llama.cpp'
         'config:show or change settings'
         'help:show help'
     )
@@ -25,10 +27,11 @@ _ai() {
     case $words[2] in
         run|chat|serve|rm|remove|bench)
             if [[ $words[CURRENT] == -* ]]; then
-                compadd -- --ctx --system --prompt --cpu --port --host --yes
+                compadd -- --ctx --system --prompt --cpu --open --port --host --yes
             else
                 compadd -a models
             fi ;;
+        setup|update) compadd -- --backend --dry-run --force --version ;;
         config)
             if (( CURRENT == 3 )); then compadd show path edit get set
             else compadd -a keys; fi ;;

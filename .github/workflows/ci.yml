@@ -58,7 +58,7 @@ jobs:
     steps:
       - name: fedora prerequisites
         if: matrix.image == 'fedora'
-        run: dnf install -y -q git findutils procps-ng
+        run: dnf install -y -q git findutils procps-ng tar gzip
 
       - uses: actions/checkout@v5
 
@@ -107,3 +107,28 @@ jobs:
           test ! -e .ci-prefix/bin/llama-cozy
           test ! -e .ci-prefix/bin/ai
           test -e "$HOME/models/org/repo/Qwen3-8B-Q4_K_M.gguf"
+
+      - name: setup picks CUDA build by driver version (dry run, no big download)
+        run: |
+          export HOME="$PWD/.ci-home3"; mkdir -p "$HOME/stub" "$HOME/models"
+          unset XDG_CONFIG_HOME XDG_DATA_HOME XDG_STATE_HOME
+          cat > "$HOME/stub/nvidia-smi" <<'EOS'
+          #!/bin/sh
+          [ "$1" = "-L" ] && { echo "GPU 0: Fake"; exit 0; }
+          echo "| NVIDIA-SMI 1.0  CUDA UMD Version: ${STUB_CUDA}  |"
+          EOS
+          chmod +x "$HOME/stub/nvidia-smi"
+          export PATH="$HOME/stub:$PATH"
+          STUB_CUDA=13.5 bash bin/llama-cozy setup --dry-run 2>&1 | grep -q 'cuda-13.5'
+          STUB_CUDA=12.9 bash bin/llama-cozy setup --dry-run 2>&1 | grep -q 'cuda-12.8'
+
+      - name: setup downloads and runs a real llama.cpp (CPU build)
+        run: |
+          export HOME="$PWD/.ci-home4"; mkdir -p "$HOME/models"
+          unset XDG_CONFIG_HOME XDG_DATA_HOME XDG_STATE_HOME
+          bash install.sh --yes --setup --prefix "$PWD/.ci-prefix4" --models-dir "$HOME/models"
+          export PATH="$PWD/.ci-prefix4/bin:$PATH"
+          ai doctor | grep -q 'managed engine'
+          ai setup --backend cpu 2>&1 | grep -q 'Already up to date'
+          bash install.sh --uninstall --prefix "$PWD/.ci-prefix4"
+          test ! -e "$HOME/.local/share/llama-cozy/engines"
