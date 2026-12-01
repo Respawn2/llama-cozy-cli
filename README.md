@@ -35,7 +35,7 @@ Ollama and LM Studio keep a service or an Electron app alive and hold on to VRAM
 Requirements: **bash ≥ 4.4** (every current distro), `find`, `du`, `curl`, `tar`. llama.cpp itself is optional: `ai setup` downloads it for you (or bring your own).
 
 ```bash
-git clone https://github.com/Respawn2/llama-cozy-cli
+git clone https://github.com/<your-user>/llama-cozy-cli
 cd llama-cozy-cli
 ./install.sh
 ```
@@ -55,13 +55,16 @@ The installer asks for your models folder (it suggests `~/.lmstudio/models`, `~/
 ### 🚀 Get llama.cpp automatically
 
 ```bash
-ai setup                      # auto-detect: NVIDIA → CUDA, AMD/Intel GPU → Vulkan, else CPU
-ai setup --backend vulkan     # force a backend (Vulkan is a ~40 MB download, CUDA ~700 MB)
+ai setup                      # auto-detect: NVIDIA → CUDA, AMD/Intel GPU → Vulkan (ROCm on request), else CPU
+ai setup --backend vulkan     # force a backend (Vulkan ≈ 40 MB, CUDA ≈ 700 MB, ROCm ≈ 290 MB)
+ai setup --backend rocm       # AMD: needs the ROCm runtime installed (see below)
 ai setup --dry-run            # show what would be downloaded
 ai update                     # newest build, same backend
 ```
 
 `setup` picks the newest official build that exists for your platform, chooses the CUDA version your driver supports, downloads it into `~/.local/share/llama-cozy/engines/`, checks that it starts and that it sees the GPU, and removes the previous engine. Everything stays inside your home directory; nothing is installed system-wide. Linux x86_64 and arm64.
+
+**AMD users:** the default is Vulkan, which needs nothing extra. `--backend rocm` downloads the official ROCm build, but it does **not** bundle ROCm itself: install your distro's ROCm runtime first (`ai doctor` / `ai setup` tell you exactly which libraries are missing). Which backend is faster depends on the model and GPU, so try both with `ai bench`.
 
 **Already have your own llama.cpp build?** Skip `setup` and point to it: `ai config set BIN_DIR ~/llama.cpp/build/bin`.
 
@@ -99,6 +102,12 @@ ai serve qwen --open                # also opens the web UI in your browser
 ```
 
 Point any OpenAI-compatible client at `http://127.0.0.1:8080/v1`. Binding beyond localhost prints a warning — use `--api-key`.
+
+**Use it from other tools (editors, chat UIs, agents)**
+
+`ai serve` speaks the OpenAI API, so anything that lets you set a custom endpoint works: base URL `http://127.0.0.1:8080/v1`, model name = the model's file name (printed on start), API key = anything. For tool-calling, make sure the server runs with chat templates enabled (newer llama.cpp does by default; otherwise `ai config set EXTRA_ARGS "--jinja"`).
+
+> ⚠️ **Autonomous agents** (OpenClaw and similar) are demanding: they typically want a context of 64k+ tokens and a model strong enough at tool calling, and they get shell/file access. Small models on small GPUs are a poor match; start with a plain chat client and raise `-c` only as far as your VRAM allows.
 
 **Download**
 

@@ -158,7 +158,7 @@ Usage:
   $PROG pull <user/repo[:quant]>  download a GGUF from Hugging Face
   $PROG rm <model>                delete a model
   $PROG bench <model> [-- …]      speed benchmark (llama-bench), e.g.  $PROG bench lfm -- -t 4,6,8
-  $PROG setup [--backend X]       download the right llama.cpp for THIS PC (CUDA / Vulkan / CPU)
+  $PROG setup [--backend X]       download the right llama.cpp for THIS PC (CUDA / ROCm / Vulkan / CPU)
   $PROG update                    update that llama.cpp to the newest build
   $PROG doctor                    check the setup (GPU, llama.cpp, PATH…)
   $PROG config [show|set K V|get K|edit|path]
@@ -264,6 +264,7 @@ cmd_serve() {
     local tries=0
     while port_busy "$port" && [ $tries -lt 20 ]; do port=$((port + 1)); tries=$((tries + 1)); done
     info "🌐 http://$host:$port   (web UI at /, OpenAI-compatible API at /v1)"
+    info "   for API clients: base URL http://$host:$port/v1, model name \"${name%.gguf}\", API key: anything"
     case $host in 127.*|localhost) ;; *) info "⚠️  Listening beyond localhost without auth — consider:  -- --api-key SECRET" ;; esac
     info "🚀 ${name%.gguf}  (ctx $ctx, GPU layers $ngl) — Ctrl+C stops the server and frees VRAM"
     if [ $open = 1 ]; then
@@ -434,6 +435,15 @@ cmd_doctor() {
         fi
     fi
 
+    local ed miss; ed=$(engine_dir)
+    if [ -n "$ed" ]; then
+        miss=$(backend_missing_libs "$ed")
+        if [ -n "$miss" ]; then
+            warn "a GPU backend in $ed can't load — missing: $(printf '%s ' $miss)"
+            missing_libs_hint "$miss" | sed 's/^/ /'
+        fi
+    fi
+
     if [ -d "$MODELS_DIR" ]; then good "models dir: $MODELS_DIR ($(list_models | wc -l) models)"
     else warn "models dir missing: $MODELS_DIR  →  $PROG config set MODELS_DIR <path>"; fi
 
@@ -460,6 +470,23 @@ gh_curl() {
 
 asset_exists() { curl -fsSL --max-time 25 -r 0-0 -o /dev/null "$GH_DL/$1/$2" 2>/dev/null; }
 
+backend_missing_libs() {  # $1 = engine dir; prints shared libraries its GPU backends cannot find
+    local d=$1 f
+    for f in "$d"/libggml-cuda.so "$d"/libggml-hip.so "$d"/libggml-vulkan.so; do
+        [ -f "$f" ] || continue
+        LD_LIBRARY_PATH="$d${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" ldd "$f" 2>/dev/null | grep 'not found' | awk '{print $1}'
+    done | sort -u
+}
+
+missing_libs_hint() {  # $1 = list of missing libs
+    case $1 in
+        *libamdhip64*|*librocblas*|*libhipblas*) info "   → the ROCm runtime is not installed. Install your distro's ROCm packages (hip runtime, rocBLAS, hipBLAS), or use:  $PROG setup --backend vulkan" ;;
+        *libcuda.so*) info "   → the NVIDIA driver is not loaded/installed. Check:  nvidia-smi   (after a driver update: reboot)" ;;
+        *libcudart*|*libcublas*) info "   → CUDA libraries missing: run  $PROG setup --force  to download them" ;;
+        *libvulkan*) info "   → install the Vulkan loader (Fedora: vulkan-loader, Debian/Ubuntu: libvulkan1)" ;;
+    esac
+}
+
 vnum() { local a=${1%%.*} b=${1#*.}; echo $((a * 1000 + b)); }
 
 driver_cuda() {  # highest CUDA version the installed NVIDIA driver supports
@@ -480,11 +507,11 @@ cmd_setup() {
     local backend="" want_tag="" dry=0 force=0
     while [ $# -gt 0 ]; do
         case $1 in
-            --backend) backend=${2:?"--backend needs cuda, vulkan or cpu"}; shift 2 ;;
+            --backend) backend=${2:?"--backend needs cuda, vulkan, rocm or cpu"}; shift 2 ;;
             --version) want_tag=${2:?"--version needs a tag like b12847"}; shift 2 ;;
             --dry-run) dry=1; shift ;;
             --force)   force=1; shift ;;
-            *)         die "Unknown option '$1'. Usage: $PROG setup [--backend cuda|vulkan|cpu] [--version bNNNN] [--dry-run] [--force]" ;;
+            *)         die "Unknown option '$1'. Usage: $PROG setup [--backend cuda|vulkan|rocm|cpu] [--version bNNNN] [--dry-run] [--force]" ;;
         esac
     done
     [ "$(uname -s)" = Linux ] || die "'$PROG setup' supports Linux only"
@@ -496,8 +523,13 @@ cmd_setup() {
         aarch64|arm64) arch=arm64 ;;
         *) die "No prebuilt llama.cpp for $(uname -m). Build it from source, then:  $PROG config set BIN_DIR <path>" ;;
     esac
-    case $backend in ''|cuda|vulkan|cpu) ;; *) die "--backend must be cuda, vulkan or cpu" ;; esac
-    if [ -z "$backend" ]; then backend=$(detect_backend); info "🔎 backend: $backend (auto-detected)"; fi
+    case $backend in ''|cuda|vulkan|rocm|cpu) ;; *) die "--backend must be cuda, vulkan, rocm or cpu" ;; esac
+    [ "$backend" = rocm ] && [ "$arch" != x64 ] && die "Prebuilt ROCm builds exist for x86_64 only"
+    if [ -z "$backend" ]; then backend=$(detect_backend); info "🔎 backend: $backend (auto-detected)"
+        if [ "$backend" = vulkan ] && { [ -e /dev/kfd ] || command -v rocm-smi >/dev/null 2>&1; }; then
+            info "💡 AMD GPU: Vulkan works out of the box. ROCm can be faster for some models (needs the ROCm runtime installed):  $PROG setup --backend rocm"
+        fi
+    fi
 
     # Newest build that actually has our assets (fresh builds upload them gradually).
     # Only github.com pages are used (no API quota): tags come from the public release feed,
@@ -520,6 +552,11 @@ cmd_setup() {
         case $backend in
             cpu)    main_asset="llama-$tag-bin-ubuntu-$arch.tar.gz" ;;
             vulkan) main_asset="llama-$tag-bin-ubuntu-vulkan-$arch.tar.gz" ;;
+            rocm)
+                cuda_ver=$(curl -fsSL --max-time 25 "https://github.com/ggml-org/llama.cpp/releases/expanded_assets/$tag" 2>/dev/null \
+                           | grep -oE "llama-$tag-bin-ubuntu-rocm-[0-9.]+-$arch\.tar\.gz" | sed -E 's/.*rocm-([0-9.]+)-.*/\1/' | sort -uV | tail -n1)
+                [ -n "$cuda_ver" ] || continue
+                main_asset="llama-$tag-bin-ubuntu-rocm-$cuda_ver-$arch.tar.gz" ;;
             cuda)
                 for maj in 14 13 12; do
                     for min in 9 8 7 6 5 4 3 2 1 0; do
@@ -545,7 +582,7 @@ cmd_setup() {
         die "Could not find a '$backend' build for $arch in the recent llama.cpp releases"
     fi
 
-    local label=$backend; [ -n "$cuda_ver" ] && label="cuda-$cuda_ver"
+    local label=$backend; [ -n "$cuda_ver" ] && label="$backend-$cuda_ver"
     local dest="$ENGINES_DIR/$tag-$label"
     info "📦 llama.cpp $tag, backend: $label"
     info "   $main_asset"
@@ -581,13 +618,18 @@ cmd_setup() {
         info "⚠️  The downloaded llama-cli doesn't start on this system. Missing libraries:"
         LD_LIBRARY_PATH="$dest" ldd "$dest/llama-cli" 2>&1 | grep 'not found' | sed 's/^/     /' >&2
     fi
+    local miss; miss=$(backend_missing_libs "$dest")
+    if [ -n "$miss" ]; then
+        info "⚠️  The GPU backend can't find these libraries:"; sed 's/^/     /' <<< "$miss" >&2
+        missing_libs_hint "$miss"
+    fi
     devs=$(LD_LIBRARY_PATH="$dest${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" "$dest/llama-cli" --list-devices 2>&1 </dev/null \
            | grep -E '^[[:space:]]*(CUDA|Vulkan|ROCm|HIP|SYCL|Metal|OpenCL)[0-9]*:')
     if [ -n "$devs" ]; then
         info "🎮 GPU found:"; printf '     %s\n' "$devs" >&2
     elif [ "$backend" != cpu ]; then
         info "⚠️  Installed, but no GPU device was found — it will run on the CPU."
-        [ "$backend" = cuda ] && info "   Try the lighter alternative:  $PROG setup --backend vulkan"
+        [ "$backend" = cuda ] && [ -z "$miss" ] && info "   Try the lighter alternative:  $PROG setup --backend vulkan"
     fi
 
     # tidy up: older engines, and a stale manual BIN_DIR that would override this one
@@ -606,7 +648,7 @@ cmd_setup() {
 
 cmd_update() {
     local cur=""
-    [ -f "$ENGINE_LINK/.cozy-info" ] && cur=$(sed -n 's/^backend=//p' "$ENGINE_LINK/.cozy-info" | sed -E 's/^(cuda)-.*/\1/')
+    [ -f "$ENGINE_LINK/.cozy-info" ] && cur=$(sed -n 's/^backend=//p' "$ENGINE_LINK/.cozy-info" | sed -E 's/^(cuda|rocm)-.*/\1/')
     if [ -n "$cur" ]; then cmd_setup --backend "$cur" "$@"; else cmd_setup "$@"; fi
 }
 
