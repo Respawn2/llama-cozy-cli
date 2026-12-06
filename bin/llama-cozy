@@ -154,6 +154,7 @@ Usage:
   $PROG [model words…]            chat with a model (no words = last used / picker)
   $PROG run <model> [options]     same, with options (see below)
   $PROG list                      show local models        (alias: ailist)
+  $PROG web <model>               open the chat in your BROWSER (same as: serve --open)
   $PROG serve <model> [--open]    web UI + OpenAI-compatible API (llama-server); --open launches the browser
   $PROG pull <user/repo[:quant]>  download a GGUF from Hugging Face
   $PROG rm <model>                delete a model
@@ -662,6 +663,7 @@ main() {
         run|chat)              shift; cmd_run "$@" ;;
         list|ls)               shift; cmd_list "$@" ;;
         serve)                 shift; cmd_serve "$@" ;;
+        web)                   shift; cmd_serve --open "$@" ;;
         pull)                  shift; cmd_pull "$@" ;;
         rm|remove)             shift; cmd_rm "$@" ;;
         bench)                 shift; cmd_bench "$@" ;;
