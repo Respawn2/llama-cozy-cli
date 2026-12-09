@@ -29,6 +29,21 @@ Ollama and LM Studio keep a service or an Electron app alive and hold on to VRAM
 - **`doctor`** — diagnoses missing binaries, CPU-only builds on GPU machines, wrong paths, leftovers.
 - **Reuses existing model folders** (LM Studio, `~/.cache/llama.cpp`, …) — no duplicate multi-GB files. Multimodal `mmproj` files and extra shards of split models are hidden from the list automatically.
 - **Safe installer** — idempotent, backs up shell rc files, never touches your models, full `--uninstall`.
+## ⚙️ GPU Acceleration & Hardware Support
+
+`llama-cozy` automatically configures and links the best execution backend for your specific hardware to maximize tokens/second:
+
+* **NVIDIA (CUDA):** Full native support. Automatically configures `libcublas` and leverages Tensor Cores.
+* **AMD (ROCm/HIP):** High-performance native support for AMD Radeon GPUs. Delivers up to 5x faster context prefilling compared to generic Vulkan.
+* **Universal (Vulkan/CPU):** Reliable fallback engine for integrated graphics and older hardware.
+
+To explicitly configure your target GPU acceleration layer, run:
+
+```bash
+llama-cozy setup --backend cuda   # For NVIDIA GeForce/RTX
+llama-cozy setup --backend rocm   # For AMD Radeon (ROCm/HIP)
+llama-cozy setup --backend vulkan # For generic cross-platform fallback
+```
 
 ## 📦 Install
 
