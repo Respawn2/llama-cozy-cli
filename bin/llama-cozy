@@ -18,15 +18,17 @@ ENGINE_LINK="$ENGINES_DIR/current"
 DEFAULT_PROMPT="You are a helpful, concise assistant. Give accurate, direct answers."
 MODELS_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/llama-cozy/models"
 SYSTEM_PROMPT=$DEFAULT_PROMPT
-CTX=4096
-GPU_LAYERS=99
+CTX=auto
+GPU_LAYERS=auto
+FIT_TARGET=""
 HOST=127.0.0.1
 PORT=8080
 BIN_DIR=""
 EXTRA_ARGS=""
-CONFIG_KEYS="MODELS_DIR SYSTEM_PROMPT CTX GPU_LAYERS HOST PORT BIN_DIR EXTRA_ARGS"
+CONFIG_KEYS="MODELS_DIR SYSTEM_PROMPT CTX GPU_LAYERS FIT_TARGET HOST PORT BIN_DIR EXTRA_ARGS"
 
 RESOLVED=""
+CHOICE=""
 
 # ---------------------------------------------------------------- helpers
 info() { printf '%s\n' "$*" >&2; }
@@ -104,7 +106,12 @@ pick() {
         [[ $n =~ ^[0-9]+$ ]] && [ "$n" -ge 1 ] && [ "$n" -le "${#rel[@]}" ] || die "Invalid choice"
         choice=${rel[n-1]}
     fi
-    RESOLVED="$MODELS_DIR/$choice"
+    if [[ "$choice" == /* ]]; then
+        RESOLVED="$choice"
+    else
+        RESOLVED="$MODELS_DIR/$choice"
+    fi
+    RESOLVED=$(realpath -m "$RESOLVED")
 }
 
 # Case-insensitive, all words must match. No words → last used model or chooser.
@@ -143,6 +150,100 @@ resolve_model() {
     esac
 }
 
+# Generic chooser: sets CHOICE. Fails (returns 1) when there is no terminal to ask on.
+choose() {
+    local label=$1 n i=1 it; shift
+    [ -t 0 ] && [ -t 2 ] || return 1
+    if command -v fzf >/dev/null 2>&1; then
+        CHOICE=$(printf '%s\n' "$@" | fzf --prompt="$label> " --height=40% --reverse) || exit 130
+    else
+        for it in "$@"; do printf '  %2d) %s\n' "$i" "$it" >&2; i=$((i + 1)); done
+        read -r -p "Choose [1-$#]: " n || exit 130
+        [[ $n =~ ^[0-9]+$ ]] && [ "$n" -ge 1 ] && [ "$n" -le "$#" ] || die "Invalid choice"
+        CHOICE=${!n}
+    fi
+}
+
+hf_base() { printf '%s' "${HF_ENDPOINT:-https://huggingface.co}"; }
+hnum()    { awk -v n="${1:-0}" 'BEGIN { if (n >= 1e6) printf "%.1fM", n/1e6; else if (n >= 1e3) printf "%.1fk", n/1e3; else printf "%d", n }'; }
+hbytes()  { awk -v n="${1:-0}" 'BEGIN { if (n <= 0) printf "?"; else if (n >= 1073741824) printf "%.1fG", n/1073741824; else printf "%.0fM", n/1048576 }'; }
+
+# Best-effort: read "general.architecture" from the GGUF header (it is the first key). Prints nothing if unsure.
+gguf_arch() {
+    local out
+    out=$(head -c 2048 "$1" 2>/dev/null | LC_ALL=C tr -c '[:alnum:]._-' '\n' | grep -v '^$' \
+          | grep -A1 -m1 -Fx 'general.architecture' | tail -n1)
+    [ "$out" = "general.architecture" ] && out=""
+    printf '%s' "$out"
+}
+
+# "Qwen3-VL-8B-Instruct-Q4_K_M-00001-of-00002.gguf" → "Qwen3-VL-8B-Instruct"
+model_stem() {
+    printf '%s' "$1" | sed -E 's/\.gguf$//I; s/-[0-9]{5}-of-[0-9]{5}$//; s/[-._](IQ[0-9]_[A-Za-z0-9_]+|Q[0-9]+_[A-Za-z0-9_]+|BF16|F16|F32)$//I'
+}
+
+# How well does this mmproj file fit this model? Name match counts most, then precision (F16 > BF16 > Q8 > F32).
+mmproj_score() {
+    local n=${1,,} st=${2,,} s=0
+    if [ ${#st} -ge 4 ] && [[ $n == *"$st"* ]]; then s=100; fi
+    if [[ $n =~ (^|[^b])f16 ]]; then s=$((s + 30))
+    elif [[ $n == *bf16* ]]; then s=$((s + 20))
+    elif [[ $n == *q8_0* ]]; then s=$((s + 15))
+    elif [[ $n == *f32* ]]; then s=$((s + 10))
+    else s=$((s + 5)); fi
+    printf '%d' "$s"
+}
+
+# Vision models ship a separate "mmproj" (projector) file next to the model.
+# Looks in the model's folder and its parent; real projectors only (architecture "clip");
+# in a shared folder (many models together) the file name must match this model.
+find_mmproj() {
+    local model=$1 d dir f a s best bestscore rel t depth strict stem
+    stem=$(model_stem "${model##*/}")
+    dir=${model%/*}
+    for d in "$dir" "${dir%/*}"; do
+        case "$d/" in "$MODELS_DIR"/*) ;; *) continue ;; esac
+        rel=${d#"$MODELS_DIR"}; rel=${rel#/}; depth=0
+        if [ -n "$rel" ]; then t=${rel//[^\/]/}; depth=$(( ${#t} + 1 )); fi
+        strict=0; [ $depth -lt 2 ] && strict=1
+        best=""; bestscore=-1
+        for f in "$d"/*mmproj*.gguf; do
+            [ -f "$f" ] || continue
+            a=$(gguf_arch "$f")
+            { [ -z "$a" ] || [ "$a" = clip ]; } || continue
+            s=$(mmproj_score "${f##*/}" "$stem")
+            if [ $strict = 1 ] && [ "$s" -lt 100 ]; then continue; fi
+            if [ "$s" -gt "$bestscore" ]; then best=$f; bestscore=$s; fi
+        done
+        if [ -n "$best" ]; then printf '%s' "$best"; return 0; fi
+    done
+    return 0
+}
+
+# Memory flags. "auto" = leave -ngl / -c UNSET so llama.cpp's own --fit picks the biggest GPU
+# offload and context that fit in your VRAM (it only adjusts arguments we did not set).
+# Old builds without --fit get the previous fixed defaults (-ngl 99, -c 4096).
+build_mem_args() {  # ctx ngl help-text → MEM_ARGS (array), EFF_CTX, EFF_NGL
+    local ctx=$1 ngl=$2 help=$3 has_fit=0
+    grep -q -- '--fit' <<< "$help" && has_fit=1
+    if [ $has_fit = 0 ]; then
+        [ "$ngl" = auto ] && ngl=99
+        [ "$ctx" = auto ] && ctx=4096
+    fi
+    MEM_ARGS=()
+    [ "$ngl" = auto ] || MEM_ARGS+=(-ngl "$ngl")
+    [ "$ctx" = auto ] || MEM_ARGS+=(-c "$ctx")
+    if [ $has_fit = 1 ] && [ -n "$FIT_TARGET" ]; then MEM_ARGS+=(--fit-target "$FIT_TARGET"); fi
+    EFF_CTX=$ctx; EFF_NGL=$ngl
+}
+mem_summary() {
+    local c=$EFF_CTX g=$EFF_NGL
+    if [ "$c" = auto ] && [ "$g" = auto ]; then printf 'ctx and GPU layers: auto — llama.cpp fits them to your memory'
+    else printf 'ctx %s, GPU layers %s' "$c" "$g"; fi
+}
+
+gguf_group() { printf '%s' "$1" | sed 's/-[0-9]\{5\}-of-[0-9]\{5\}\.gguf$/.gguf/'; }
+
 port_busy() { (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null; }
 
 # ---------------------------------------------------------------- commands
@@ -156,8 +257,12 @@ Usage:
   $PROG list                      show local models        (alias: ailist)
   $PROG web <model>               open the chat in your BROWSER (same as: serve --open)
   $PROG serve <model> [--open]    web UI + OpenAI-compatible API (llama-server); --open launches the browser
-  $PROG pull <user/repo[:quant]>  download a GGUF from Hugging Face
+  $PROG pull <user/repo[:quant]>  download a GGUF from Hugging Face (also: $PROG pull granite 4.2 → search + pick)
+  $PROG search <words>            search GGUF repos on Hugging Face
+  $PROG search <words>            search GGUF models on Hugging Face
+  $PROG info <model>              size, quantization, architecture, vision support
   $PROG rm <model>                delete a model
+  $PROG fit <model> [-c N]        what llama.cpp would offload / which context fits (dry run)
   $PROG bench <model> [-- …]      speed benchmark (llama-bench), e.g.  $PROG bench lfm -- -t 4,6,8
   $PROG setup [--backend X]       download the right llama.cpp for THIS PC (CUDA / ROCm / Vulkan / CPU)
   $PROG update                    update that llama.cpp to the newest build
@@ -168,10 +273,11 @@ Model words are matched case-insensitively against file names:
   $PROG qwen 8b q4        → picks the one model containing all three words
 
 run options:
-  -c, --ctx N         context size (default: $CTX)
+  -c, --ctx N|auto    context size (default: $CTX — llama.cpp picks what fits your VRAM)
   -s, --system TEXT   system prompt for this session
   -p, --prompt TEXT   one-shot: answer and exit (stdin works too: echo hi | $PROG qwen)
       --cpu           don't offload to GPU
+      --text-only     vision models: don't load the image projector (saves VRAM)
   --  …               pass raw flags straight to llama.cpp
 
 Memory is released the moment you exit (Ctrl+C / Ctrl+D): nothing keeps running.
@@ -179,7 +285,7 @@ USAGE
 }
 
 cmd_list() {
-    local mode=table p b
+    local mode=table p b eye
     case ${1:-} in --names) mode=names ;; --paths) mode=paths ;; esac
     local -a all=(); mapfile -t all < <(list_models)
 
@@ -198,13 +304,14 @@ cmd_list() {
     printf '📂 %s\n' "$MODELS_DIR"
     for p in "${all[@]}"; do
         b=${p##*/}; b=${b%.gguf}
-        printf '  • %-52s %6s  %s\n' "$b" "$(hsize "$p")" "$(quant_of "$b")"
+        eye=""; [ -n "$(find_mmproj "$p")" ] && eye="👁"
+        printf '  • %-52s %6s  %-8s %-9s %s\n' "$b" "$(hsize "$p")" "$(quant_of "$b")" "$(gguf_arch "$p")" "$eye"
     done
     printf '  %d model(s)\n' "${#all[@]}"
 }
 
 cmd_run() {
-    local ctx=$CTX ngl=$GPU_LAYERS sys=$SYSTEM_PROMPT prompt=""
+    local ctx=$CTX ngl=$GPU_LAYERS sys=$SYSTEM_PROMPT prompt="" text_only=0 mm="" helptxt=""
     local -a terms=() extra=() cfg_extra=() cmd=()
     while [ $# -gt 0 ]; do
         case $1 in
@@ -212,6 +319,7 @@ cmd_run() {
             -s|--system) sys=${2:?"$1 needs a value"}; shift 2 ;;
             -p|--prompt) prompt=${2:?"$1 needs a value"}; shift 2 ;;
             --cpu)       ngl=0; shift ;;
+            --text-only) text_only=1; shift ;;
             --)          shift; extra=("$@"); break ;;
             -*)          die "Unknown option '$1' (raw llama.cpp flags go after --)" ;;
             *)           terms+=("$1"); shift ;;
@@ -226,28 +334,43 @@ cmd_run() {
 
     [ -z "$prompt" ] && [ ! -t 0 ] && prompt=$(cat)
 
-    cmd=("$(bin llama-cli)" -m "$model" -ngl "$ngl" -c "$ctx")
+    helptxt=$("$(bin llama-cli)" --help 2>&1)
+    build_mem_args "$ctx" "$ngl" "$helptxt"
+    cmd=("$(bin llama-cli)" -m "$model" "${MEM_ARGS[@]}")
     if [ -n "$prompt" ]; then
-        cmd+=(-no-cnv --no-display-prompt -p "$prompt")
+        if grep -q -- '--single-turn' <<< "$helptxt"; then          # current llama.cpp
+            cmd+=(-st --no-display-prompt -p "$prompt")
+            if [ -n "$sys" ] && grep -q -- '--system-prompt' <<< "$helptxt"; then cmd+=(--system-prompt "$sys"); fi
+        else                                                          # older builds
+            cmd+=(-no-cnv --no-display-prompt -p "$prompt")
+        fi
     elif [ -n "$sys" ]; then
-        if "$(bin llama-cli)" --help 2>&1 | grep -q -- '--system-prompt'; then
+        if grep -q -- '--system-prompt' <<< "$helptxt"; then
             cmd+=(--system-prompt "$sys")
         else                              # older llama.cpp builds
             cmd+=(-cnv -p "$sys")
         fi
     fi
+    if [ $text_only = 0 ]; then
+        mm=$(find_mmproj "$model")
+        if [ -n "$mm" ] && grep -q -- '--mmproj' <<< "$helptxt"; then
+            cmd+=(--mmproj "$mm")
+            info "👁 vision on: ${mm##*/}   (add --text-only to skip it and save VRAM)"
+        fi
+    fi
 
-    info "🚀 ${name%.gguf}  (ctx $ctx, GPU layers $ngl)"
+    info "🚀 ${name%.gguf}  ($(mem_summary))"
     exec "${cmd[@]}" "${cfg_extra[@]}" "${extra[@]}"
 }
 
 cmd_serve() {
-    local ctx=$CTX ngl=$GPU_LAYERS host=$HOST port=$PORT open=0
+    local ctx=$CTX ngl=$GPU_LAYERS host=$HOST port=$PORT open=0 text_only=0 mm=""
     local -a terms=() extra=() cfg_extra=()
     while [ $# -gt 0 ]; do
         case $1 in
             -c|--ctx)  ctx=${2:?"$1 needs a value"}; shift 2 ;;
             --open)    open=1; shift ;;
+            --text-only) text_only=1; shift ;;
             --port)    port=${2:?"$1 needs a value"}; shift 2 ;;
             --host)    host=${2:?"$1 needs a value"}; shift 2 ;;
             --cpu)     ngl=0; shift ;;
@@ -262,12 +385,14 @@ cmd_serve() {
     remember "$model"
     [ -n "$EXTRA_ARGS" ] && read -r -a cfg_extra <<< "$EXTRA_ARGS"
 
+    local helptxt; helptxt=$("$(bin llama-server)" --help 2>&1)
+    build_mem_args "$ctx" "$ngl" "$helptxt"
     local tries=0
     while port_busy "$port" && [ $tries -lt 20 ]; do port=$((port + 1)); tries=$((tries + 1)); done
     info "🌐 http://$host:$port   (web UI at /, OpenAI-compatible API at /v1)"
     info "   for API clients: base URL http://$host:$port/v1, model name \"${name%.gguf}\", API key: anything"
     case $host in 127.*|localhost) ;; *) info "⚠️  Listening beyond localhost without auth — consider:  -- --api-key SECRET" ;; esac
-    info "🚀 ${name%.gguf}  (ctx $ctx, GPU layers $ngl) — Ctrl+C stops the server and frees VRAM"
+    info "🚀 ${name%.gguf}  ($(mem_summary)) — Ctrl+C stops the server and frees VRAM"
     if [ $open = 1 ]; then
         local url="http://$host:$port" srv_pid=$$ i
         case $host in 0.0.0.0|::) url="http://127.0.0.1:$port" ;; esac
@@ -283,8 +408,30 @@ cmd_serve() {
             info "   (xdg-open not found — open $url yourself)"
         fi
     fi
-    exec "$(bin llama-server)" -m "$model" -ngl "$ngl" -c "$ctx" --host "$host" --port "$port" \
-        --alias "${name%.gguf}" "${cfg_extra[@]}" "${extra[@]}"
+    local -a srv=("$(bin llama-server)" -m "$model" "${MEM_ARGS[@]}" --host "$host" --port "$port" --alias "${name%.gguf}")
+    if [ $text_only = 0 ]; then
+        mm=$(find_mmproj "$model")
+        [ -n "$mm" ] && { srv+=(--mmproj "$mm"); info "👁 vision on: ${mm##*/}   (add --text-only to skip it and save VRAM)"; }
+    fi
+    exec "${srv[@]}" "${cfg_extra[@]}" "${extra[@]}"
+}
+
+cmd_fit() {  # what would llama.cpp pick for this model on this machine?
+    local ctx=""; local -a terms=()
+    while [ $# -gt 0 ]; do
+        case $1 in
+            -c|--ctx) ctx=${2:?"$1 needs a value"}; shift 2 ;;
+            -*)       die "Unknown option '$1'" ;;
+            *)        terms+=("$1"); shift ;;
+        esac
+    done
+    need_bin llama-fit-params
+    resolve_model "${terms[@]}"
+    local -a args=(-m "$RESOLVED")
+    [ -n "$ctx" ] && [ "$ctx" != auto ] && args+=(-c "$ctx")
+    [ -n "$FIT_TARGET" ] && args+=(--fit-target "$FIT_TARGET")
+    info "🧮 asking llama.cpp what fits for ${RESOLVED##*/} …"
+    exec "$(bin llama-fit-params)" "${args[@]}"
 }
 
 cmd_bench() {
@@ -303,53 +450,185 @@ cmd_bench() {
     if [ $has_ngl = 1 ]; then
         exec "$(bin llama-bench)" -m "$RESOLVED" "${extra[@]}"
     fi
+    if [ "$GPU_LAYERS" = auto ]; then
+        exec "$(bin llama-bench)" -m "$RESOLVED" "${extra[@]}"
+    fi
     exec "$(bin llama-bench)" -m "$RESOLVED" -ngl "$GPU_LAYERS" "${extra[@]}"
 }
 
-cmd_pull() {
-    [ $# -ge 1 ] || die "Usage: $PROG pull <user/repo>[:quant]   e.g. $PROG pull unsloth/Qwen3-8B-GGUF:Q4_K_M"
-    command -v curl >/dev/null 2>&1 || die "curl is required for pull"
-    local spec=${1#https://huggingface.co/} repo quant=Q4_K_M
-    repo=${spec%%:*}
-    [[ $spec == *:* ]] && quant=${spec#*:}
-    [[ $repo == */* ]] || die "Repo must look like user/name"
-
+hf_search() {  # words → lines "repo  ↓downloads ♥likes", most downloaded first
+    local q=$1 json obj id dl lk out
     local -a auth=(); [ -n "${HF_TOKEN:-}" ] && auth=(-H "Authorization: Bearer $HF_TOKEN")
-    info "🔎 Looking up $repo …"
-    local json
-    json=$(curl -fsSL "${auth[@]}" "https://huggingface.co/api/models/$repo") \
-        || die "Could not read $repo (typo, private or gated? set HF_TOKEN)"
+    json=$(curl -fsSL "${auth[@]}" -G "$(hf_base)/api/models" \
+           --data-urlencode "search=$q" --data-urlencode "filter=gguf" \
+           --data-urlencode "sort=downloads" --data-urlencode "direction=-1" --data-urlencode "limit=25") || return 1
+    out=$(while IFS= read -r obj || [ -n "$obj" ]; do
+              id=$(grep -oE '"id": *"[^"]+/[^"]+"' <<< "$obj" | head -n1 | cut -d'"' -f4)
+              [ -n "$id" ] || continue
+              dl=$(grep -oE '"downloads": *[0-9]+' <<< "$obj" | head -n1 | grep -oE '[0-9]+')
+              lk=$(grep -oE '"likes": *[0-9]+' <<< "$obj" | head -n1 | grep -oE '[0-9]+')
+              printf '%-46s ↓%-6s ♥%s\n' "$id" "$(hnum "${dl:-0}")" "${lk:-0}"
+          done < <(printf '%s' "$json" | sed 's/},{/}\n{/g') | awk '!seen[$1]++')
+    if [ -z "$out" ] && [[ $q == *" "* ]]; then       # "granite 4.2" → "granite-4.2"
+        hf_search "${q// /-}"; return
+    fi
+    printf '%s\n' "$out"
+}
 
-    local -a files=() sel=() keys=()
-    mapfile -t files < <(printf '%s' "$json" | grep -oE '"rfilename": *"[^"]+\.gguf"' | cut -d'"' -f4 | grep -vi mmproj)
-    [ ${#files[@]} -gt 0 ] || die "No GGUF files in $repo"
+hf_files() {  # repo → lines "size|file" for every .gguf in the repo
+    local json obj f sz
+    local -a auth=(); [ -n "${HF_TOKEN:-}" ] && auth=(-H "Authorization: Bearer $HF_TOKEN")
+    json=$(curl -fsSL "${auth[@]}" "$(hf_base)/api/models/$1?blobs=true") || return 1
+    while IFS= read -r obj || [ -n "$obj" ]; do
+        f=$(grep -oE '"rfilename": *"[^"]+"' <<< "$obj" | head -n1 | cut -d'"' -f4)
+        case ${f,,} in *.gguf) ;; *) continue ;; esac
+        obj=${obj#*\"rfilename\"}                      # only look at this file's own fields
+        sz=$(grep -oE '"size": *[0-9]+' <<< "$obj" | head -n1 | grep -oE '[0-9]+')
+        printf '%s|%s\n' "${sz:-0}" "$f"
+    done < <(printf '%s' "$json" | sed 's/},{/}\n{/g' | grep '"rfilename"')
+}
 
-    local f k
-    for f in "${files[@]}"; do
-        if [[ ${f,,} == *"${quant,,}"* ]]; then
-            sel+=("$f")
-            k=$(printf '%s' "$f" | sed 's/-[0-9]\{5\}-of-[0-9]\{5\}\.gguf$/.gguf/')
-            [[ " ${keys[*]:-} " == *" $k "* ]] || keys+=("$k")
+hf_download() {  # repo remote-path local-path
+    local repo=$1 f=$2 dest=$3 rc
+    local -a auth=(); [ -n "${HF_TOKEN:-}" ] && auth=(-H "Authorization: Bearer $HF_TOKEN")
+    if [ -f "$dest" ]; then info "✔ already have ${dest##*/}"; return 0; fi
+    mkdir -p "${dest%/*}"
+    info "⬇️  ${f##*/}"
+    curl -fL -C - --progress-bar "${auth[@]}" -o "$dest.part" "$(hf_base)/$repo/resolve/main/${f// /%20}"; rc=$?
+    { [ $rc -eq 0 ] || [ $rc -eq 33 ]; } || return 1
+    mv "$dest.part" "$dest"
+}
+
+cmd_search() {
+    [ $# -ge 1 ] || die "Usage: $PROG search <words>   e.g. $PROG search granite 4.2"
+    command -v curl >/dev/null 2>&1 || die "curl is required for search"
+    local -a hits=()
+    mapfile -t hits < <(hf_search "$*")
+    { [ ${#hits[@]} -gt 0 ] && [ -n "${hits[0]}" ]; } || die "Nothing on Hugging Face matches '$*' (GGUF repos only)"
+    printf '%s\n' "${hits[@]}"
+    info "→ download one:  $PROG pull <repo>[:quant]"
+}
+
+cmd_pull() {
+    local vision=1 a; local -a args=()
+    for a in "$@"; do case $a in --no-vision) vision=0 ;; *) args+=("$a") ;; esac; done
+    [ ${#args[@]} -ge 1 ] || die "Usage: $PROG pull <user/repo>[:quant] | <search words>   e.g. $PROG pull granite 4.2"
+    command -v curl >/dev/null 2>&1 || die "curl is required for pull"
+
+    local spec="${args[*]}" repo quant=""
+    spec=${spec#https://huggingface.co/}; spec=${spec#"$(hf_base)"/}; spec=${spec%%\?*}
+    if [[ $spec == */blob/* || $spec == */resolve/* ]]; then      # a link copied from the website
+        repo=$(cut -d/ -f1,2 <<< "$spec"); quant=${spec##*/}
+    else
+        if [[ $spec == *:* ]]; then quant=${spec#*:}; spec=${spec%%:*}; fi
+        if [[ $spec == */* && $spec != *" "* ]]; then
+            repo=$spec
+        else                                                       # not a repo name → search
+            info "🔎 searching Hugging Face for '$spec' …"
+            local -a hits=()
+            mapfile -t hits < <(hf_search "$spec")
+            { [ ${#hits[@]} -gt 0 ] && [ -n "${hits[0]}" ]; } || die "Nothing on Hugging Face matches '$spec' (GGUF repos only)"
+            if [ ${#hits[@]} -eq 1 ]; then repo=${hits[0]%% *}; info "   found: $repo"
+            elif choose "repo" "${hits[@]}"; then repo=${CHOICE%% *}
+            else
+                info "Several repos match — pick one and run again, e.g.  $PROG pull ${hits[0]%% *}"
+                printf '  %s\n' "${hits[@]}" >&2; exit 1
+            fi
         fi
-    done
-    if [ ${#sel[@]} -eq 0 ]; then
-        info "No file matches '$quant'. Available:"; printf '  %s\n' "${files[@]}" >&2; exit 1
-    fi
-    if [ ${#keys[@]} -gt 1 ]; then
-        info "'$quant' is ambiguous, be more specific:"; printf '  %s\n' "${keys[@]}" >&2; exit 1
     fi
 
-    local dest
-    for f in "${sel[@]}"; do
-        dest="$MODELS_DIR/$repo/$f"
-        if [ -f "$dest" ]; then info "✔ already have ${f##*/}"; continue; fi
-        mkdir -p "${dest%/*}"
-        info "⬇️  ${f##*/}"
-        curl -fL -C - --progress-bar "${auth[@]}" -o "$dest.part" \
-            "https://huggingface.co/$repo/resolve/main/$f" || die "Download failed (re-run to resume)"
-        mv "$dest.part" "$dest"
+    info "📦 $repo"
+    local rows
+    rows=$(hf_files "$repo") || die "Could not read $repo (typo, private or gated? set HF_TOKEN)"
+
+    local -a keys=() mmrows=() cand=() disp=() parts=()
+    local -A gsize=() gfiles=()
+    local sz f k lbl star i chosen=""
+    while IFS='|' read -r sz f; do
+        [ -n "$f" ] || continue
+        if [[ ${f,,} == *mmproj* ]]; then mmrows+=("$f"); continue; fi
+        k=$(gguf_group "$f")
+        if [ -z "${gfiles[$k]:-}" ]; then keys+=("$k"); gfiles[$k]=$f; else gfiles[$k]+="|$f"; fi
+        gsize[$k]=$(( ${gsize[$k]:-0} + ${sz:-0} ))
+    done <<< "$rows"
+    [ ${#keys[@]} -gt 0 ] || die "No GGUF model files in $repo"
+
+    for k in "${keys[@]}"; do
+        if [ -z "$quant" ] || [[ ${k,,} == *"${quant,,}"* ]]; then cand+=("$k"); fi
     done
-    info "✅ Done. Try:  $PROG ${quant,,}"
+    if [ ${#cand[@]} -eq 0 ]; then
+        info "No file matches '$quant' in $repo."
+        cand=("${keys[@]}"); quant=""
+    fi
+
+    if [ ${#cand[@]} -eq 1 ]; then
+        chosen=${cand[0]}
+    else
+        mapfile -t cand < <(for k in "${cand[@]}"; do printf '%s\t%s\n' "${gsize[$k]}" "$k"; done | sort -n | cut -f2)
+        for k in "${cand[@]}"; do
+            lbl=$(quant_of "${k##*/}"); star=" "; [[ ${k^^} == *Q4_K_M* ]] && star="★"
+            disp+=("$(printf '%s %-8s %7s  %s' "$star" "${lbl:--}" "$(hbytes "${gsize[$k]}")" "${k##*/}")")
+        done
+        info "🎚  ${#cand[@]} variants (★ = the usual good default):"
+        if choose "quant" "${disp[@]}"; then
+            for i in "${!disp[@]}"; do [ "${disp[$i]}" = "$CHOICE" ] && chosen=${cand[$i]}; done
+        else
+            for k in "${cand[@]}"; do [[ ${k^^} == *Q4_K_M* ]] && chosen=$k; done
+            if [ -n "$chosen" ] && [ -z "$quant" ]; then
+                info "ℹ️  no terminal to ask on — using the usual default (Q4_K_M)"
+            else
+                info "Several variants — pick one with  $PROG pull $repo:<quant>  :"
+                printf '  %s\n' "${disp[@]}" >&2; exit 1
+            fi
+        fi
+    fi
+    [ -n "$chosen" ] || die "No variant selected"
+
+    local dest mdir=""
+    IFS='|' read -ra parts <<< "${gfiles[$chosen]}"
+    for f in "${parts[@]}"; do
+        dest="$MODELS_DIR/$repo/$f"
+        [ -z "$mdir" ] && mdir=${dest%/*}
+        hf_download "$repo" "$f" "$dest" || die "Download failed (re-run to resume)"
+    done
+
+    # Vision models: the projector goes next to the model (best fit for THIS model)
+    local best="" bs=-1 s stem
+    if [ ${#mmrows[@]} -gt 0 ]; then
+        if [ $vision = 1 ]; then
+            stem=$(model_stem "${chosen##*/}")
+            for f in "${mmrows[@]}"; do
+                s=$(mmproj_score "${f##*/}" "$stem")
+                if [ "$s" -gt "$bs" ]; then bs=$s; best=$f; fi
+            done
+            info "👁  ${best##*/}   (vision projector)"
+            hf_download "$repo" "$best" "$mdir/${best##*/}" || die "Download failed (re-run to resume)"
+        else
+            info "ℹ️  skipping the vision projector (--no-vision)"
+        fi
+    fi
+    info "✅ Done. Try:  $PROG ${repo##*/}"
+    [ -n "$best" ] && info "   👁 It can see images: use  $PROG web ${repo##*/}  and attach a picture in the chat."
+    return 0
+}
+
+cmd_info() {
+    resolve_model "$@"
+    local f=$RESOLVED mm a q
+    a=$(gguf_arch "$f"); mm=$(find_mmproj "$f"); q=$(quant_of "${f##*/}")
+    printf 'file:    %s\n' "$f"
+    printf 'size:    %s\n' "$(hsize "$f")"
+    printf 'quant:   %s\n' "${q:-?}"
+    printf 'arch:    %s\n' "${a:-unknown}"
+    if [ -n "$mm" ]; then
+        printf 'vision:  yes (%s)\n' "${mm##*/}"
+    else
+        case $a in
+            *vl*|*llava*|*pixtral*|*minicpmv*|*mllama*)
+                printf 'vision:  no projector found, but this architecture usually has one — try:  %s pull <repo>\n' "$PROG" ;;
+            *) printf 'vision:  no (text only)\n' ;;
+        esac
+    fi
 }
 
 cmd_rm() {
@@ -367,6 +646,11 @@ cmd_rm() {
         [[ $ans == [yY]* ]] || { info "Cancelled."; return 0; }
     fi
     rm -f -- "${victims[@]}"
+    local mdir=${f%/*}
+    if [ -z "$(find "$mdir" -maxdepth 1 -name '*.gguf' ! -iname '*mmproj*' 2>/dev/null | head -n1)" ]; then
+        rm -f -- "$mdir"/*mmproj*.gguf 2>/dev/null
+        rmdir "$mdir" 2>/dev/null
+    fi
     [ -f "$LAST_FILE" ] && [ "$(cat "$LAST_FILE")" = "$f" ] && rm -f "$LAST_FILE"
     info "✅ Deleted."
 }
@@ -383,6 +667,10 @@ cmd_config() {
         edit) mkdir -p "$CONFIG_DIR"; touch "$CONFIG_FILE"; exec ${EDITOR:-${VISUAL:-vi}} "$CONFIG_FILE" ;;
         set)  k=${1:?"Usage: $PROG config set KEY VALUE"}; shift; v=$*; v=${v//$'\n'/ }
               case " $CONFIG_KEYS " in *" $k "*) ;; *) die "Unknown key '$k'. Keys: $CONFIG_KEYS" ;; esac
+              case $k in
+                  CTX|GPU_LAYERS) [[ $v == auto || $v =~ ^[0-9]+$ ]] || die "$k must be a number or 'auto'" ;;
+                  FIT_TARGET)     [[ -z $v || $v =~ ^[0-9,]+$ ]] || die "FIT_TARGET is MiB of VRAM to keep free (e.g. 512, or 512,1024 per device)" ;;
+              esac
               mkdir -p "$CONFIG_DIR"
               tmp=$(mktemp "$CONFIG_DIR/.cfg.XXXXXX")
               [ -f "$CONFIG_FILE" ] && grep -v "^$k=" "$CONFIG_FILE" > "$tmp"
@@ -665,8 +953,11 @@ main() {
         serve)                 shift; cmd_serve "$@" ;;
         web)                   shift; cmd_serve --open "$@" ;;
         pull)                  shift; cmd_pull "$@" ;;
+        info)                  shift; cmd_info "$@" ;;
+        search)                shift; cmd_search "$@" ;;
         rm|remove)             shift; cmd_rm "$@" ;;
         bench)                 shift; cmd_bench "$@" ;;
+        fit)                   shift; cmd_fit "$@" ;;
         doctor)                shift; cmd_doctor ;;
         setup)                 shift; cmd_setup "$@" ;;
         update)                shift; cmd_update "$@" ;;
