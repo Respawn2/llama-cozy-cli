@@ -48,6 +48,7 @@ BINDIR="$PREFIX/bin"
 CONF_HOME=${XDG_CONFIG_HOME:-$HOME/.config}
 BASH_COMP="$PREFIX/share/bash-completion/completions"
 ZSH_COMP="$PREFIX/share/zsh/site-functions"
+MAN_DIR="$PREFIX/share/man/man1"
 if [ "$PREFIX" = "$HOME/.local" ]; then
     FISH_COMP="$CONF_HOME/fish/completions"
 else
@@ -121,7 +122,8 @@ migrate_legacy() {
 do_uninstall() {
     say "🐐 llama-cozy-cli: uninstalling…"
     $SUDO rm -f "$BINDIR/llama-cozy" "$BINDIR/ai" "$BINDIR/ailist" \
-                "$BASH_COMP/ai" "$ZSH_COMP/_ai" "$FISH_COMP/ai.fish"
+                "$BASH_COMP/ai" "$ZSH_COMP/_ai" "$FISH_COMP/ai.fish" \
+                "$MAN_DIR/llama-cozy.1" "$MAN_DIR/ai.1" "$MAN_DIR/ailist.1"
     rm -rf "${XDG_DATA_HOME:-$HOME/.local/share}/llama-cozy/engines" && say "🧹 downloaded llama.cpp engine removed"
     migrate_legacy
     drop_block "$HOME/.bashrc"
@@ -187,6 +189,14 @@ do_install() {
     command -v zsh  >/dev/null 2>&1 && $SUDO install -Dm644 "$SRC/completions/_ai" "$ZSH_COMP/_ai"
     command -v fish >/dev/null 2>&1 && $SUDO install -Dm644 "$SRC/completions/ai.fish" "$FISH_COMP/ai.fish"
 
+    # manual page: man llama-cozy / man ai / man ailist
+    if [ -f "$SRC/man/llama-cozy.1" ]; then
+        $SUDO install -Dm644 "$SRC/man/llama-cozy.1" "$MAN_DIR/llama-cozy.1"
+        $SUDO ln -sf llama-cozy.1 "$MAN_DIR/ai.1"
+        $SUDO ln -sf llama-cozy.1 "$MAN_DIR/ailist.1"
+        say "📖 manual installed:  man ai"
+    fi
+
     # Config via the tool itself (no shell-specific escaping, ever)
     local tool="$BINDIR/llama-cozy"
     "$tool" config set MODELS_DIR "$MODELS_DIR" >/dev/null
@@ -224,6 +234,10 @@ fpath=(\"$ZSH_COMP\" \$fpath)   # must come before compinit"
 
     local other; other=$(type -P ai 2>/dev/null || true)
     [ -n "$other" ] && [ "$other" != "$BINDIR/ai" ] && warn "another 'ai' exists at $other and may take priority over ours."
+
+    if [ -f "$MAN_DIR/llama-cozy.1" ] && command -v man >/dev/null 2>&1 && ! MANPATH="${MANPATH:-}" man -w llama-cozy >/dev/null 2>&1; then
+        say "ℹ️  'man' doesn't search $PREFIX/share/man yet — add it:  export MANPATH=\"$PREFIX/share/man:\$MANPATH\"   (or read it now:  man -l $MAN_DIR/llama-cozy.1)"
+    fi
 
     say "--------------------------------------------------"
     say "🎉 Done! Open a new terminal, then try:"

@@ -1,0 +1,448 @@
+.TH LLAMA\-COZY 1 "December 17, 2026" "llama-cozy 1.1.0" "User Commands"
+.SH NAME
+llama\-cozy, ai, ailist \- short commands for llama.cpp: chat with, serve, download and manage local GGUF models
+.SH SYNOPSIS
+.B llama\-cozy
+[\fImodel words\fR]
+.br
+.B llama\-cozy
+.I command
+[\fIoptions\fR] [\fIarguments\fR]
+.PP
+.B ai
+is the same program as
+.BR llama\-cozy .
+.B ailist
+is
+.BR "llama\-cozy list" .
+.SH DESCRIPTION
+.B llama\-cozy
+is a thin launcher for the
+.B llama.cpp
+command line tools.
+It replaces long commands such as
+.RS
+.B llama\-cli \-m /path/to/some\-model\-Q4_K_M.gguf \-ngl 99 \-c 4096 ...
+.RE
+with
+.RS
+.B ai some model
+.RE
+.PP
+There is no daemon and no background process.
+.B llama\-cozy
+finds the model, builds the command line and then
+.BR exec (3)s
+the real
+.B llama\-cli
+or
+.BR llama\-server ,
+so when you quit (Ctrl+C, Ctrl+D) all RAM and VRAM are released at once.
+.PP
+It is a plain executable, not a shell function, and behaves the same in fish, bash, zsh and any other shell.
+.SH MODEL SELECTION
+Commands that take a
+.I model
+accept one or more
+.IR words .
+They are matched case\-insensitively against the file names of the \fB.gguf\fR files found (recursively) in
+.BR MODELS_DIR ;
+every word must match.
+For example
+.B ai qwen 8b q4
+selects the one model whose name contains all three words.
+.PP
+An exact file name (without \fB.gguf\fR) always wins over partial matches.
+If several models still match, a menu is shown on a terminal
+.RB ( fzf (1)
+if installed, a numbered list otherwise); without a terminal the command fails and lists the matches.
+.PP
+With no words, the model used last is chosen, or the menu is shown if there is none.
+Multimodal projector files (\fImmproj\fR) and all but the first part of split models are not listed as models.
+.SH COMMANDS
+.TP
+.RI [ words ]
+Chat with the model in the terminal.
+Same as
+.BR run .
+.TP
+\fBrun\fR \fImodel\fR [\fIoptions\fR] (alias \fBchat\fR)
+Chat in the terminal using
+.BR llama\-cli .
+See \fBOPTIONS FOR run AND serve\fR.
+.TP
+\fBlist\fR [\fB\-\-names\fR | \fB\-\-paths\fR] (alias \fBls\fR)
+Show local models with size, quantization, architecture and a marker for models that can see images.
+.B \-\-names
+prints bare names and
+.B \-\-paths
+prints full paths, one per line, for use in scripts and shell completion.
+.TP
+\fBweb\fR \fImodel\fR [\fIoptions\fR]
+Start the web chat and open it in the browser.
+Same as \fBserve \-\-open\fR.
+.TP
+\fBserve\fR \fImodel\fR [\fIoptions\fR]
+Start
+.B llama\-server
+(web interface at \fB/\fR, OpenAI\-compatible API at \fB/v1\fR).
+If the port is busy the next free one is used.
+The model name for API clients is the file name without \fB.gguf\fR.
+.TP
+\fBpull\fR \fIuser/repo\fR[\fB:\fR\fIquant\fR] | \fIwords\fR [\fB\-\-no\-vision\fR]
+Download a GGUF model from Hugging Face into
+.IR MODELS_DIR / user / repo / .
+The argument can be a repository, a repository with a quantization
+.RB ( unsloth/Qwen3\-8B\-GGUF:Q6_K ;
+a substring such as \fB:q6\fR works),
+a link copied from the website, or plain search words
+.RB ( "ai pull granite 4.2" ),
+in which case the matching repositories are listed to choose from.
+.IP
+When the repository has several quantizations, a menu shows them with file sizes; a star marks the usual default
+\fBQ4_K_M\fR.
+Without a terminal, \fBQ4_K_M\fR is used if it exists, otherwise the command fails and lists the choices.
+Split models are downloaded completely, and interrupted downloads resume when the command is repeated.
+.IP
+If the repository contains a vision projector (\fImmproj\fR), the best one (F16 preferred) is downloaded next to the model, unless
+.B \-\-no\-vision
+is given.
+.TP
+\fBsearch\fR \fIwords\fR
+Search Hugging Face for GGUF repositories, most downloaded first.
+.TP
+\fBinfo\fR \fImodel\fR
+Show file, size, quantization, architecture (read from the GGUF header) and whether a vision projector is available.
+.TP
+\fBrm\fR \fImodel\fR [\fB\-y\fR|\fB\-\-yes\fR] (alias \fBremove\fR)
+Delete a model, including all parts of a split model, after confirmation.
+If it was the last model in its folder, the leftover projector files and the empty folder are removed too.
+.TP
+\fBfit\fR \fImodel\fR [\fB\-c\fR \fIN\fR]
+Dry run: ask
+.B llama\-fit\-params
+what llama.cpp would offload to the GPU and which context size fits in memory.
+Warns if an NVIDIA GPU exists that llama.cpp cannot see (the answer is then for CPU and RAM only).
+.TP
+\fBbench\fR \fImodel\fR [\fB\-\-\fR \fIargs\fR]
+Run
+.BR llama\-bench .
+Everything after \fB\-\-\fR is passed on, for example \fBai bench lfm \-\- \-t 4,6,8\fR.
+.TP
+\fBsetup\fR [\fB\-\-backend\fR \fIcuda\fR|\fIvulkan\fR|\fIrocm\fR|\fIcpu\fR] [\fB\-\-version\fR \fItag\fR] [\fB\-\-dry\-run\fR] [\fB\-\-force\fR]
+Download the right official llama.cpp build for this computer, see \fBENGINE\fR below.
+.TP
+\fBupdate\fR
+Update the downloaded llama.cpp to the newest build, keeping its backend.
+.TP
+\fBdoctor\fR [\fB\-\-fix\fR [\fB\-\-yes\fR]]
+Check the setup: llama.cpp binaries, GPU and driver, whether the GPU backend can load all its shared libraries,
+models folder, optional tools.
+Exit status is 0 if nothing needs attention.
+.IP
+With \fB\-\-fix\fR, look for missing shared libraries by their exact name in the usual places
+(\fI/usr/local\fR, \fI/opt\fR, \fI/usr/lib*\fR) and offer to register their folder in
+.I /etc/ld.so.conf.d/llama\-cozy\-cuda.conf
+and run
+.BR ldconfig (8)
+(uses
+.BR sudo (8)).
+When the downloaded llama.cpp is in use, it also offers to remove old llama.cpp files copied by hand into
+.I /usr/local
+or
+.I /usr/lib64
+that no package owns.
+Removal always needs an explicit "y";
+.B \-\-yes
+only skips the question before registering libraries and never deletes anything.
+.TP
+\fBconfig\fR [\fBshow\fR | \fBget\fR \fIKEY\fR | \fBset\fR \fIKEY VALUE\fR | \fBedit\fR | \fBpath\fR]
+Show or change settings, see \fBCONFIGURATION\fR.
+.TP
+\fBhelp\fR, \fB\-h\fR, \fB\-\-help\fR
+Print a short usage summary.
+.TP
+\fBversion\fR, \fB\-V\fR, \fB\-\-version\fR
+Print the version.
+.SH OPTIONS FOR run AND serve
+.TP
+\fB\-c\fR, \fB\-\-ctx\fR \fIN\fR|\fBauto\fR
+Context size in tokens.
+.TP
+\fB\-s\fR, \fB\-\-system\fR \fITEXT\fR
+(\fBrun\fR) System prompt for this session.
+.TP
+\fB\-p\fR, \fB\-\-prompt\fR \fITEXT\fR
+(\fBrun\fR) One\-shot mode: answer once and exit.
+If standard input is not a terminal, its contents are used as the prompt:
+.B cat notes.txt | ai qwen
+.TP
+.B \-\-cpu
+Do not offload layers to the GPU.
+.TP
+.B \-\-text\-only
+For vision models: do not load the image projector (saves VRAM).
+.TP
+.B \-\-open
+(\fBserve\fR) Open the web interface in the browser (using
+.BR xdg\-open (1))
+once the server is up.
+.TP
+.BI \-\-port " N"
+(\fBserve\fR) Port, default from
+.BR PORT .
+.TP
+.BI \-\-host " ADDRESS"
+(\fBserve\fR) Address to listen on, default from
+.BR HOST .
+A warning is printed for anything but localhost, because the server has no password by default.
+.TP
+.B \-\-
+Everything after it is passed unchanged to llama.cpp, for example
+.BR "ai qwen \-\- \-\-temp 0.3 \-\-repeat\-penalty 1.1" .
+.SH MEMORY AND CONTEXT
+By default
+.B llama\-cozy
+does not pass
+.B \-ngl
+or
+.B \-c
+(settings
+.B GPU_LAYERS
+and
+.B CTX
+are
+.BR auto ).
+Current llama.cpp then chooses the largest GPU offload and context that fit in your memory
+(its
+.B \-\-fit
+option, which only adjusts arguments that were not set).
+A model larger than your VRAM is therefore partly offloaded instead of failing.
+.PP
+Values you give explicitly (\fB\-c 8192\fR, \fB\-\-cpu\fR, \fBGPU_LAYERS=20\fR) are passed as they are.
+.B FIT_TARGET
+sets how many MiB of VRAM to leave free.
+Older llama.cpp builds without
+.B \-\-fit
+get the previous fixed defaults
+.B \-ngl 99 \-c 4096
+instead.
+.B llama\-cozy fit
+shows what would be chosen.
+.PP
+The memory for the whole context is reserved when the program starts, not gradually while you chat.
+.SH VISION MODELS
+Image\-capable models come with a separate projector file whose name contains
+.IR mmproj .
+When a model is run or served,
+.B llama\-cozy
+looks for a projector in the model's folder and one folder above it, checks that it really is a projector
+(GGUF architecture
+.BR clip ),
+and enables vision.
+In a folder shared by many models the file name must match the model's name.
+If several fit, F16 is preferred over BF16, Q8_0 and F32.
+If there is none, the model runs as plain text, silently.
+.B \-\-text\-only
+disables this.
+.SH ENGINE
+.B setup
+detects the hardware and downloads the matching official llama.cpp build from its GitHub releases:
+.TP
+.B cuda
+NVIDIA GPU (chosen automatically when
+.BR nvidia\-smi (1)
+works).
+The CUDA version is the newest one your driver supports, and the CUDA runtime libraries are downloaded with it.
+.TP
+.B vulkan
+AMD and Intel GPUs (chosen automatically).
+Needs nothing besides the GPU driver.
+.TP
+.B rocm
+AMD, on request only.
+This build does not include ROCm: its runtime libraries must be installed on the system
+.RB ( doctor
+and
+.B setup
+name any that are missing).
+Which of ROCm and Vulkan is faster depends on the model and GPU.
+.TP
+.B cpu
+No GPU, or when forced.
+.PP
+Files go to
+.I ~/.local/share/llama\-cozy/engines/
+and nothing is installed system\-wide or run as root.
+The newest build that really has the needed files is used (fresh builds upload them gradually).
+Only the newest engine is kept.
+After installing,
+.B setup
+checks that the programs start and which GPU llama.cpp sees, and reports missing libraries.
+Only Linux, x86_64 and arm64 (ROCm: x86_64 only).
+.PP
+.B setup
+does not need the GitHub API, so its rate limit does not apply.
+.PP
+llama.cpp is looked up in this order: \fBBIN_DIR\fR if set, the engine downloaded by \fBsetup\fR, then
+.BR PATH .
+Running
+.B setup
+clears an old manual
+.BR BIN_DIR .
+.SH CONFIGURATION
+Settings are stored as plain
+.IB KEY = value
+lines in
+.I ~/.config/llama\-cozy/config
+(parsed, never executed as shell code) and managed with
+.BR "llama\-cozy config" .
+Only keys you changed are stored.
+.TP
+.B MODELS_DIR
+Where the \fB.gguf\fR files live, searched recursively.
+Existing folders of other programs can be used as they are.
+Default:
+.IR ~/.local/share/llama\-cozy/models .
+.TP
+.B SYSTEM_PROMPT
+Default system prompt.
+.TP
+.B CTX
+Context size: a number or \fBauto\fR (default).
+.TP
+.B GPU_LAYERS
+Layers on the GPU: a number, \fB0\fR for CPU only, or \fBauto\fR (default).
+.TP
+.B FIT_TARGET
+MiB of VRAM that llama.cpp's \fB\-\-fit\fR keeps free (its own default is 1024).
+Empty by default.
+.TP
+.B HOST
+Address for \fBserve\fR, default \fB127.0.0.1\fR.
+.TP
+.B PORT
+Port for \fBserve\fR, default \fB8080\fR.
+.TP
+.B BIN_DIR
+Folder with \fBllama\-cli\fR and \fBllama\-server\fR, for a llama.cpp you built or downloaded yourself.
+.TP
+.B EXTRA_ARGS
+Flags always appended to the llama.cpp command line, for example \fB\-\-repeat\-penalty 1.1\fR.
+.SH ENVIRONMENT
+.TP
+.B HF_TOKEN
+Hugging Face access token, for private or gated repositories.
+.TP
+.B HF_ENDPOINT
+Hugging Face address, default \fBhttps://huggingface.co\fR; use it for a mirror.
+.TP
+.B GITHUB_TOKEN
+Sent to GitHub when looking up llama.cpp releases, if set.
+.TP
+.BR LLAMA_MODELS_DIR ", " LLAMA_PROMPT
+Override \fBMODELS_DIR\fR and \fBSYSTEM_PROMPT\fR (names used by the first version).
+.TP
+.BR EDITOR ", " VISUAL
+Used by \fBconfig edit\fR.
+.TP
+.BR XDG_CONFIG_HOME ", " XDG_DATA_HOME ", " XDG_STATE_HOME
+Relocate the files below.
+.PP
+.B LD_LIBRARY_PATH
+is set only for the llama.cpp programs
+.B llama\-cozy
+starts, never globally.
+.SH FILES
+.TP
+.I ~/.config/llama\-cozy/config
+Settings.
+.TP
+.I ~/.local/share/llama\-cozy/models/
+Default models folder.
+.TP
+.I ~/.local/share/llama\-cozy/engines/
+llama.cpp downloaded by \fBsetup\fR; \fIcurrent\fR points to the one in use.
+.TP
+.I ~/.local/state/llama\-cozy/last
+The model used last.
+.TP
+.I /etc/ld.so.conf.d/llama\-cozy\-cuda.conf
+Written only by \fBdoctor \-\-fix\fR after you agree.
+Remove it, then run \fBldconfig\fR, to undo.
+.SH EXAMPLES
+Download a model by searching, then chat with it:
+.PP
+.RS
+.nf
+ai pull granite 4.2
+ai granite
+.fi
+.RE
+.PP
+Chat in the browser with a bigger context:
+.PP
+.RS
+.B ai web qwen \-c 16384
+.RE
+.PP
+Process a file with a system prompt, without an interactive session:
+.PP
+.RS
+.B cat notes.txt | ai qwen \-s "summarize in five lines"
+.RE
+.PP
+Get llama.cpp for this computer and check everything:
+.PP
+.RS
+.nf
+ai setup
+ai doctor
+.fi
+.RE
+.PP
+Download a specific quantization and see what fits:
+.PP
+.RS
+.nf
+ai pull unsloth/Qwen3\-8B\-GGUF:Q6_K
+ai fit qwen3 8b
+.fi
+.RE
+.SH EXIT STATUS
+.TP
+.B 0
+Success.
+.TP
+.B 1
+An error; the message explains it.
+.B doctor
+also returns 1 when something needs attention.
+.TP
+.B 130
+Cancelled at a prompt.
+.PP
+For commands that start llama.cpp the exit status is that of the llama.cpp program.
+.SH SECURITY
+The server listens on localhost only, unless told otherwise.
+It has no password by default, so any program on your computer (and any web page open in your browser) may talk to it;
+before using
+.B \-\-host
+with a non\-local address add a key:
+.BR "ai serve model \-\- \-\-api\-key SECRET" .
+.PP
+.B llama\-cozy
+runs
+.BR sudo (8)
+only for
+.BR "doctor \-\-fix" ,
+only after showing what will be changed, and never installs third\-party repositories or system packages.
+.SH SEE ALSO
+.BR fzf (1),
+.BR nvidia\-smi (1),
+.BR ldconfig (8),
+.BR xdg\-open (1)
+.PP
+llama.cpp: https://github.com/ggml\-org/llama.cpp
+.SH AUTHORS
+The llama\-cozy contributors.

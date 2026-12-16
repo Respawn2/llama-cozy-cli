@@ -7,9 +7,13 @@ _ai() {
         'run:chat with a model'
         'list:list local models'
         'serve:start OpenAI-compatible server'
-        'pull:download a GGUF from Hugging Face'
+        'web:chat in the browser (web UI)'
+        'pull:download a GGUF from Hugging Face (or search by words)'
+        'search:search GGUF models on Hugging Face'
+        'info:size, quantization, architecture, vision'
         'rm:delete a model'
         'bench:benchmark a model'
+        'fit:what fits on this machine (dry run)'
         'doctor:check the setup'
         'setup:download the right llama.cpp for this PC'
         'update:update llama.cpp'
@@ -17,7 +21,7 @@ _ai() {
         'help:show help'
     )
     models=(${(f)"$(command ai list --names 2>/dev/null)"})
-    keys=(MODELS_DIR SYSTEM_PROMPT CTX GPU_LAYERS HOST PORT BIN_DIR EXTRA_ARGS)
+    keys=(MODELS_DIR SYSTEM_PROMPT CTX GPU_LAYERS FIT_TARGET HOST PORT BIN_DIR EXTRA_ARGS)
 
     if (( CURRENT == 2 )); then
         _describe -t commands 'command' cmds
@@ -25,9 +29,9 @@ _ai() {
         return
     fi
     case $words[2] in
-        run|chat|serve|rm|remove|bench)
+        run|chat|serve|web|rm|remove|bench|info|fit)
             if [[ $words[CURRENT] == -* ]]; then
-                compadd -- --ctx --system --prompt --cpu --open --port --host --yes
+                compadd -- --ctx --system --prompt --cpu --text-only --open --port --host --yes
             else
                 compadd -a models
             fi ;;

@@ -106,12 +106,7 @@ pick() {
         [[ $n =~ ^[0-9]+$ ]] && [ "$n" -ge 1 ] && [ "$n" -le "${#rel[@]}" ] || die "Invalid choice"
         choice=${rel[n-1]}
     fi
-    if [[ "$choice" == /* ]]; then
-        RESOLVED="$choice"
-    else
-        RESOLVED="$MODELS_DIR/$choice"
-    fi
-    RESOLVED=$(realpath -m "$RESOLVED")
+    RESOLVED="$MODELS_DIR/$choice"
 }
 
 # Case-insensitive, all words must match. No words → last used model or chooser.
@@ -242,6 +237,10 @@ mem_summary() {
     else printf 'ctx %s, GPU layers %s' "$c" "$g"; fi
 }
 
+gpu_devices() {  # lines like "CUDA0: NVIDIA …": the GPUs llama.cpp can actually use
+    "$(bin llama-cli)" --list-devices 2>&1 </dev/null | grep -E '^[[:space:]]*(CUDA|Vulkan|ROCm|HIP|SYCL|Metal|OpenCL)[0-9]*:'
+}
+
 gguf_group() { printf '%s' "$1" | sed 's/-[0-9]\{5\}-of-[0-9]\{5\}\.gguf$/.gguf/'; }
 
 port_busy() { (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null; }
@@ -258,7 +257,6 @@ Usage:
   $PROG web <model>               open the chat in your BROWSER (same as: serve --open)
   $PROG serve <model> [--open]    web UI + OpenAI-compatible API (llama-server); --open launches the browser
   $PROG pull <user/repo[:quant]>  download a GGUF from Hugging Face (also: $PROG pull granite 4.2 → search + pick)
-  $PROG search <words>            search GGUF repos on Hugging Face
   $PROG search <words>            search GGUF models on Hugging Face
   $PROG info <model>              size, quantization, architecture, vision support
   $PROG rm <model>                delete a model
@@ -266,7 +264,7 @@ Usage:
   $PROG bench <model> [-- …]      speed benchmark (llama-bench), e.g.  $PROG bench lfm -- -t 4,6,8
   $PROG setup [--backend X]       download the right llama.cpp for THIS PC (CUDA / ROCm / Vulkan / CPU)
   $PROG update                    update that llama.cpp to the newest build
-  $PROG doctor                    check the setup (GPU, llama.cpp, PATH…)
+  $PROG doctor [--fix]            check the setup; --fix repairs library paths (asks before using sudo)
   $PROG config [show|set K V|get K|edit|path]
 
 Model words are matched case-insensitively against file names:
@@ -281,6 +279,7 @@ run options:
   --  …               pass raw flags straight to llama.cpp
 
 Memory is released the moment you exit (Ctrl+C / Ctrl+D): nothing keeps running.
+Full manual: man llama-cozy
 USAGE
 }
 
@@ -430,6 +429,10 @@ cmd_fit() {  # what would llama.cpp pick for this model on this machine?
     local -a args=(-m "$RESOLVED")
     [ -n "$ctx" ] && [ "$ctx" != auto ] && args+=(-c "$ctx")
     [ -n "$FIT_TARGET" ] && args+=(--fit-target "$FIT_TARGET")
+    if command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi -L >/dev/null 2>&1 && [ -z "$(gpu_devices)" ]; then
+        info "⚠️  Your NVIDIA GPU is not visible to llama.cpp, so the answer below is for CPU and RAM only."
+        info "   Run:  $PROG doctor   (usually a missing CUDA library — fix it with:  $PROG setup)"
+    fi
     info "🧮 asking llama.cpp what fits for ${RESOLVED##*/} …"
     exec "$(bin llama-fit-params)" "${args[@]}"
 }
@@ -681,7 +684,102 @@ cmd_config() {
     esac
 }
 
+# ---------------------------------------------------------------- system repair (opt-in, uses sudo)
+LDCONF=/etc/ld.so.conf.d/llama-cozy-cuda.conf
+
+sudo_run() { if [ "$(id -u)" = 0 ]; then "$@"; else sudo "$@"; fi; }
+
+# ldconfig lives in /sbin or /usr/sbin, which regular users often don't have in PATH (Debian/Ubuntu)
+run_ldconfig() {
+    local l
+    for l in "$(command -v ldconfig 2>/dev/null)" /sbin/ldconfig /usr/sbin/ldconfig; do
+        if [ -n "$l" ] && [ -x "$l" ]; then sudo_run "$l"; return; fi
+    done
+    return 1
+}
+
+confirm() {  # never answers for you
+    local ans; read -r -p "$1 [y/N] " ans || return 1
+    [[ $ans == [yY]* ]]
+}
+
+# A GPU backend wants a shared library (e.g. libcublas.so.13) the linker can't find. If the system
+# has it somewhere (CUDA toolkit from dnf/apt, /opt/cuda, …), register that folder — matched by the
+# exact soname, so a libcublas.so.12 never gets mistaken for the libcublas.so.13 an engine needs.
+fix_system_libs() {  # $1 = 1 → don't ask before registering (still needs sudo)
+    local auto=$1 ed miss so found
+    local -a dirs=() lost=()
+    ed=$(engine_dir)
+    if [ -z "$ed" ]; then info "ℹ️  no llama.cpp engine yet — run:  $PROG setup"; return 0; fi
+    miss=$(backend_missing_libs "$ed")
+    if [ -z "$miss" ]; then info "✅ GPU backend libraries: nothing missing"; return 0; fi
+    while IFS= read -r so; do
+        [ -n "$so" ] || continue
+        case $so in
+            libcuda.so*) lost+=("$so   (part of the NVIDIA driver — check: nvidia-smi; reboot after a driver update)"); continue ;;
+        esac
+        found=$(find /usr/local /opt /usr/lib64 /usr/lib /lib64 -maxdepth 6 \( -type f -o -type l \) -name "$so*" 2>/dev/null | head -n1)
+        if [ -n "$found" ]; then dirs+=("${found%/*}"); else lost+=("$so"); fi
+    done <<< "$miss"
+
+    if [ ${#dirs[@]} -gt 0 ]; then
+        mapfile -t dirs < <(printf '%s\n' "${dirs[@]}" | sort -u)
+        info "🔎 these libraries exist on your system, but the linker doesn't know the folders:"
+        printf '     %s\n' "${dirs[@]}" >&2
+        info "   I can list them in $LDCONF and run ldconfig (needs sudo)."
+        info "   Undo any time:  sudo rm $LDCONF && sudo ldconfig"
+        if [ "$auto" = 1 ] || confirm "   Do it?"; then
+            if printf '%s\n' "${dirs[@]}" | sudo_run tee "$LDCONF" >/dev/null && run_ldconfig; then
+                info "✅ registered"
+            else
+                info "⚠️  could not write $LDCONF"
+            fi
+        fi
+    fi
+    if [ ${#lost[@]} -gt 0 ]; then
+        info "❌ not found anywhere on this system:"
+        printf '     %s\n' "${lost[@]}" >&2
+        info "   → '$PROG setup' downloads the CUDA libraries together with llama.cpp (no root needed)."
+    fi
+    if [ -z "$(backend_missing_libs "$ed")" ]; then info "✅ all GPU backend libraries resolve now"; fi
+    return 0
+}
+
+# Leftovers from copying files by hand into system folders. Only offered when the managed engine
+# is in use, only files no package owns, never our own tool, and only after an explicit yes.
+fix_stray_files() {
+    if [ -n "$BIN_DIR" ] || [ ! -x "$ENGINE_LINK/llama-cli" ]; then return 0; fi
+    local f owned
+    local -a stray=()
+    for f in /usr/local/bin/llama-* /usr/local/lib/libggml* /usr/local/lib/libllama* /usr/local/lib/ggml/* \
+             /usr/lib64/libggml* /usr/lib64/libllama* /usr/lib64/ggml/*; do
+        [ -e "$f" ] || continue
+        [ "${f##*/}" = llama-cozy ] && continue
+        owned=0
+        if   command -v rpm    >/dev/null 2>&1; then rpm -qf "$f"    >/dev/null 2>&1 && owned=1
+        elif command -v dpkg   >/dev/null 2>&1; then dpkg -S "$f"    >/dev/null 2>&1 && owned=1
+        elif command -v pacman >/dev/null 2>&1; then pacman -Qo "$f" >/dev/null 2>&1 && owned=1
+        else continue; fi
+        [ $owned = 1 ] || stray+=("$f")
+    done
+    [ ${#stray[@]} -gt 0 ] || return 0
+    info "🧹 old llama.cpp files in system folders that no package owns (the managed engine doesn't need them):"
+    printf '     %s\n' "${stray[@]}" >&2
+    info "   If you installed them on purpose for another program, answer no."
+    if confirm "   Remove them?"; then
+        if sudo_run rm -f -- "${stray[@]}" && run_ldconfig; then info "✅ removed"; fi
+    fi
+}
+
 cmd_doctor() {
+    local fix=0 yes=0 a
+    for a in "$@"; do
+        case $a in
+            --fix) fix=1 ;;
+            -y|--yes) yes=1 ;;
+            *) die "Usage: $PROG doctor [--fix [--yes]]" ;;
+        esac
+    done
     local ok=0 b out gpu=""
     good() { printf '  ✅ %s\n' "$*"; }
     warn() { printf '  ⚠️  %s\n' "$*"; ok=1; }
@@ -730,6 +828,7 @@ cmd_doctor() {
         if [ -n "$miss" ]; then
             warn "a GPU backend in $ed can't load — missing: $(printf '%s ' $miss)"
             missing_libs_hint "$miss" | sed 's/^/ /'
+            [ $fix = 1 ] || echo "   → try:  $PROG doctor --fix   (looks for these libraries already installed on this system)"
         fi
     fi
 
@@ -742,6 +841,13 @@ cmd_doctor() {
     # Old v0 leftovers shadow the new command in fish/bash
     [ -f "$HOME/.config/fish/functions/ai.fish" ] && warn "old fish function ~/.config/fish/functions/ai.fish shadows this command → re-run install.sh"
     [ -f "$HOME/.llama-cozy-env" ] && warn "old ~/.llama-cozy-env still exists → re-run install.sh to migrate"
+
+    if [ $fix = 1 ]; then
+        echo; echo "🔧 repair"
+        fix_system_libs "$yes"
+        fix_stray_files
+        echo "Run  $PROG doctor  again to check the result."
+    fi
 
     if [ $ok = 0 ]; then echo "All good 🎉"; else echo "Some things need attention ↑"; fi
     return $ok
@@ -771,7 +877,7 @@ missing_libs_hint() {  # $1 = list of missing libs
     case $1 in
         *libamdhip64*|*librocblas*|*libhipblas*) info "   → the ROCm runtime is not installed. Install your distro's ROCm packages (hip runtime, rocBLAS, hipBLAS), or use:  $PROG setup --backend vulkan" ;;
         *libcuda.so*) info "   → the NVIDIA driver is not loaded/installed. Check:  nvidia-smi   (after a driver update: reboot)" ;;
-        *libcudart*|*libcublas*) info "   → CUDA libraries missing: run  $PROG setup --force  to download them" ;;
+        *libcudart*|*libcublas*) info "   → CUDA libraries missing: run  $PROG setup --force  to download them, or  $PROG doctor --fix  to register CUDA libraries already installed on this system" ;;
         *libvulkan*) info "   → install the Vulkan loader (Fedora: vulkan-loader, Debian/Ubuntu: libvulkan1)" ;;
     esac
 }
@@ -958,7 +1064,7 @@ main() {
         rm|remove)             shift; cmd_rm "$@" ;;
         bench)                 shift; cmd_bench "$@" ;;
         fit)                   shift; cmd_fit "$@" ;;
-        doctor)                shift; cmd_doctor ;;
+        doctor)                shift; cmd_doctor "$@" ;;
         setup)                 shift; cmd_setup "$@" ;;
         update)                shift; cmd_update "$@" ;;
         config)                shift; cmd_config "$@" ;;
