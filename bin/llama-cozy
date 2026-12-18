@@ -48,6 +48,9 @@ load_config() {
     [ -n "${LLAMA_PROMPT:-}" ] && SYSTEM_PROMPT=$LLAMA_PROMPT
     MODELS_DIR=${MODELS_DIR/#\~/$HOME}
     BIN_DIR=${BIN_DIR/#\~/$HOME}
+    # No trailing slashes: they break the "path relative to MODELS_DIR" arithmetic (doubled paths)
+    while [ "${#MODELS_DIR}" -gt 1 ] && [ "${MODELS_DIR: -1}" = / ]; do MODELS_DIR=${MODELS_DIR%/}; done
+    while [ "${#BIN_DIR}" -gt 1 ] && [ "${BIN_DIR: -1}" = / ]; do BIN_DIR=${BIN_DIR%/}; done
 }
 
 # Where the llama.cpp binaries live: BIN_DIR (manual) > managed engine (ai setup) > PATH
@@ -671,6 +674,9 @@ cmd_config() {
         set)  k=${1:?"Usage: $PROG config set KEY VALUE"}; shift; v=$*; v=${v//$'\n'/ }
               case " $CONFIG_KEYS " in *" $k "*) ;; *) die "Unknown key '$k'. Keys: $CONFIG_KEYS" ;; esac
               case $k in
+                  MODELS_DIR|BIN_DIR) while [ "${#v}" -gt 1 ] && [ "${v: -1}" = / ]; do v=${v%/}; done ;;
+              esac
+              case $k in
                   CTX|GPU_LAYERS) [[ $v == auto || $v =~ ^[0-9]+$ ]] || die "$k must be a number or 'auto'" ;;
                   FIT_TARGET)     [[ -z $v || $v =~ ^[0-9,]+$ ]] || die "FIT_TARGET is MiB of VRAM to keep free (e.g. 512, or 512,1024 per device)" ;;
               esac
@@ -855,7 +861,8 @@ cmd_doctor() {
 
 # ---------------------------------------------------------------- engine management
 GH_API="https://api.github.com/repos/ggml-org/llama.cpp"
-GH_DL="https://github.com/ggml-org/llama.cpp/releases/download"
+GH_WEB="${COZY_GITHUB:-https://github.com}"   # override for mirrors and tests
+GH_DL="$GH_WEB/ggml-org/llama.cpp/releases/download"
 
 gh_curl() {
     local -a auth=()
@@ -932,23 +939,31 @@ cmd_setup() {
     local -a tags=()
     if [ -n "$want_tag" ]; then tags=("$want_tag")
     else
-        mapfile -t tags < <(curl -fsSL "https://github.com/ggml-org/llama.cpp/releases.atom" 2>/dev/null \
+        mapfile -t tags < <(curl -fsSL "$GH_WEB/ggml-org/llama.cpp/releases.atom" 2>/dev/null \
                             | grep -oE 'releases/tag/b[0-9]+' | cut -d/ -f3 | awk '!seen[$0]++' | head -n 8)
         if [ ${#tags[@]} -eq 0 ]; then
             mapfile -t tags < <(gh_curl "$GH_API/releases?per_page=8" 2>/dev/null | grep -oE '"tag_name": *"b[0-9]+"' | grep -oE 'b[0-9]+')
         fi
     fi
     [ ${#tags[@]} -gt 0 ] || die "Could not reach GitHub to look up llama.cpp releases (no network?)"
+    # The feed only shows the 10 newest builds, and at times none of them has downloads yet
+    # (release builds can lag behind by dozens of tags). Keep walking back, by build number.
+    if [ -z "$want_tag" ]; then
+        local top=${tags[0]#b} n
+        for n in $(seq $((top - ${#tags[@]})) -1 $((top - 90))); do tags+=("b$n"); done
+    fi
 
     local tag main_asset="" cudart_asset="" cuda_ver="" drv="" found=0 maj min
     [ "$backend" = cuda ] && { drv=$(driver_cuda); [ -n "$drv" ] || drv=12.8; }
     for tag in "${tags[@]}"; do
         main_asset=""; cudart_asset=""; cuda_ver=""
+        # cheap check first: does this build have any Linux downloads at all?
+        asset_exists "$tag" "llama-$tag-bin-ubuntu-$arch.tar.gz" || continue
         case $backend in
             cpu)    main_asset="llama-$tag-bin-ubuntu-$arch.tar.gz" ;;
             vulkan) main_asset="llama-$tag-bin-ubuntu-vulkan-$arch.tar.gz" ;;
             rocm)
-                cuda_ver=$(curl -fsSL --max-time 25 "https://github.com/ggml-org/llama.cpp/releases/expanded_assets/$tag" 2>/dev/null \
+                cuda_ver=$(curl -fsSL --max-time 25 "$GH_WEB/ggml-org/llama.cpp/releases/expanded_assets/$tag" 2>/dev/null \
                            | grep -oE "llama-$tag-bin-ubuntu-rocm-[0-9.]+-$arch\.tar\.gz" | sed -E 's/.*rocm-([0-9.]+)-.*/\1/' | sort -uV | tail -n1)
                 [ -n "$cuda_ver" ] || continue
                 main_asset="llama-$tag-bin-ubuntu-rocm-$cuda_ver-$arch.tar.gz" ;;
@@ -977,6 +992,9 @@ cmd_setup() {
         die "Could not find a '$backend' build for $arch in the recent llama.cpp releases"
     fi
 
+    if [ -z "$want_tag" ] && [ "$tag" != "${tags[0]}" ]; then
+        info "ℹ️  the newest builds (${tags[0]} …) have no downloads on GitHub yet — using $tag"
+    fi
     local label=$backend; [ -n "$cuda_ver" ] && label="$backend-$cuda_ver"
     local dest="$ENGINES_DIR/$tag-$label"
     info "📦 llama.cpp $tag, backend: $label"

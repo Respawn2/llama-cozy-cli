@@ -175,6 +175,7 @@ do_install() {
         MODELS_DIR=$(ask "📂 Folder with your .gguf models" "$def")
     fi
     MODELS_DIR=${MODELS_DIR/#\~/$HOME}
+    while [ "${#MODELS_DIR}" -gt 1 ] && [ "${MODELS_DIR: -1}" = / ]; do MODELS_DIR=${MODELS_DIR%/}; done
     [ -d "$MODELS_DIR" ] || { mkdir -p "$MODELS_DIR" 2>/dev/null && say "📁 created $MODELS_DIR"; }
 
     if [ -z "$PROMPT" ] && [ -n "$LEGACY_PROMPT" ]; then PROMPT=$LEGACY_PROMPT; fi
